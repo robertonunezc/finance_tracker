@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import os
 import tempfile
+from io import StringIO
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.core.management import call_command
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.urls import reverse
 from django.test import TestCase
@@ -1812,3 +1814,128 @@ class ReceiptReviewReportExclusionTests(TestCase):
         self.assertEqual(item_report.item_count, 1)
         self.assertEqual(item_report.rows[0].receipt_id, str(active.receipt_id))
         self.assertEqual(category_report.grand_total, Decimal("10.00"))
+
+
+class ReceiptConfidenceAnalysisTests(TestCase):
+    def raw_payload(self):
+        return {
+            "store_name": {"value": "OXXO", "source_text": "OXXO", "confidence": 0.95},
+            "subtotal": {"value": "", "source_text": "", "confidence": 0.40},
+            "discount": {"value": "", "source_text": "", "confidence": 0.30},
+            "total": {"value": "100.00", "source_text": "TOTAL 100.00", "confidence": 0.91},
+            "items": [
+                {
+                    "name": {"value": "LECHE", "source_text": "LECHE", "confidence": 0.70},
+                    "unit_price": {"value": "90.00", "source_text": "90.00", "confidence": 0.88},
+                    "line_total": {"value": "90.00", "source_text": "90.00", "confidence": 0.85},
+                    "quantity": {"value": "1.000", "source_text": "1", "confidence": 0.60},
+                    "category": {"value": "dairy", "source_text": "LECHE", "confidence": 0.82},
+                }
+            ],
+        }
+
+    def corrected_payload(self):
+        return {
+            "store_name": {"value": "oxxo", "reviewed": True},
+            "subtotal": {"value": "", "reviewed": True},
+            "discount": {"value": "", "reviewed": True},
+            "total": {"value": "110.00", "reviewed": True},
+            "items": [
+                {
+                    "name": {"value": "leche", "reviewed": True},
+                    "unit_price": {"value": "90", "reviewed": True},
+                    "line_total": {"value": "90", "reviewed": True},
+                    "quantity": {"value": "1", "reviewed": True},
+                    "category": {"value": "groceries", "reviewed": True},
+                }
+            ],
+        }
+
+    def create_review(self, *, status, raw_extraction=None, corrected_payload=None):
+        receipt = Receipt.objects.create(
+            user_id=f"confidence-{status}",
+            purchase_date=timezone.now(),
+            total_amount=Decimal("110.00"),
+            image_url=f"{status}.jpg",
+            status="completed" if status == "approved" else "needs_review",
+        )
+        return ReceiptExtractionReview.objects.create(
+            receipt=receipt,
+            status=status,
+            overall_confidence=0.5,
+            issues=[],
+            raw_extraction=raw_extraction or self.raw_payload(),
+            corrected_payload=corrected_payload or self.corrected_payload(),
+        )
+
+    def test_summarizes_threshold_quality_and_field_error_clusters(self):
+        from receipt.confidence_analysis import analyze_payload_pair, summarize_outcomes
+
+        outcomes = analyze_payload_pair(
+            review_id=1,
+            receipt_id="receipt-1",
+            raw_extraction=self.raw_payload(),
+            corrected_payload=self.corrected_payload(),
+        )
+
+        summary = summarize_outcomes(outcomes, review_count=1, threshold=0.80)
+
+        self.assertEqual(summary.review_count, 1)
+        self.assertEqual(summary.field_count, 7)
+        self.assertEqual(summary.wrong_count, 2)
+        self.assertEqual(summary.high_confidence_total, 5)
+        self.assertEqual(summary.high_confidence_wrong, 2)
+        self.assertEqual(summary.high_confidence_wrong_pct, Decimal("40.00"))
+        self.assertEqual(summary.low_confidence_total, 2)
+        self.assertEqual(summary.low_confidence_correct, 2)
+        self.assertEqual(summary.low_confidence_correct_pct, Decimal("100.00"))
+        self.assertEqual(summary.by_field["total"].wrong_count, 1)
+        self.assertEqual(summary.by_field["items.category"].wrong_count, 1)
+        self.assertEqual(summary.by_field["items.name"].correct_count, 1)
+
+    def test_added_corrected_item_fields_are_wrong_without_model_confidence(self):
+        from receipt.confidence_analysis import analyze_payload_pair, summarize_outcomes
+
+        raw = {**self.raw_payload(), "items": []}
+        corrected = self.corrected_payload()
+
+        outcomes = analyze_payload_pair(
+            review_id=1,
+            receipt_id="receipt-1",
+            raw_extraction=raw,
+            corrected_payload=corrected,
+        )
+        item_outcomes = [
+            outcome for outcome in outcomes if outcome.field_path.startswith("items[0].")
+        ]
+        summary = summarize_outcomes(outcomes, review_count=1, threshold=0.80)
+
+        self.assertEqual(len(item_outcomes), 5)
+        self.assertTrue(all(not outcome.is_correct for outcome in item_outcomes))
+        self.assertTrue(all(outcome.confidence is None for outcome in item_outcomes))
+        self.assertEqual(summary.missing_confidence_total, 5)
+
+    def test_management_command_uses_only_approved_reviews_and_writes_csv(self):
+        self.create_review(status="approved")
+        self.create_review(status="needs_review")
+        stdout = StringIO()
+
+        with tempfile.NamedTemporaryFile(suffix=".csv", delete=False) as csv_file:
+            csv_path = csv_file.name
+        self.addCleanup(lambda: os.path.exists(csv_path) and os.unlink(csv_path))
+
+        call_command("analyze_receipt_confidence", csv=csv_path, stdout=stdout)
+
+        output = stdout.getvalue()
+        self.assertIn("Approved reviews analyzed: 1", output)
+        self.assertIn("confidence >= 0.80: 5 fields, 2 wrong (40.00%)", output)
+        self.assertIn("confidence < 0.80: 2 fields, 2 correct (100.00%)", output)
+        csv_contents = Path(csv_path).read_text()
+        self.assertIn(
+            "review_id,receipt_id,field_path,field_name,confidence,is_correct,raw_value,corrected_value",
+            csv_contents,
+        )
+        self.assertIn(
+            "items[0].category,items.category,0.82,False,dairy,groceries",
+            csv_contents,
+        )
