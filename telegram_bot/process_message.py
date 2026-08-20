@@ -128,6 +128,8 @@ async def process_receipt_upload(update: Update, context: ContextTypes.DEFAULT_T
             temp_file_path = temp_file.name
 
         chat_id = update.effective_chat.id if update.effective_chat else update.message.chat_id
+        # TODO: Consider classify the receipt type (ticket vs statement) here before upload,
+        # or let the user choose via inline keyboard
         result = await sync_to_async(receipt_services.prepare_receipt_upload)(
             ReceiptUploadRequest(
                 user_id=get_receipt_user(update),
