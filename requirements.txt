@@ -24,3 +24,4 @@ django-jazzmin==3.0.1
 python-json-logger==4.0.0
 celery==5.4.0
 pgvector==0.4.2
+pypdf==6.21.4
