@@ -21,6 +21,7 @@ from receipt.dataclasses import ReceiptUploadRequest
 from receipt.formatting import format_quantity
 from receipt.forms import ReceiptUploadForm
 from receipt.models import Category, Receipt, ReceiptExtractionReview
+from bank_statement import services as statement_services
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +78,12 @@ def upload(request):
             uploaded_file = form.cleaned_data["document"]
             try:
                 temp_file_path = _write_uploaded_receipt_file(uploaded_file)
+                if form.cleaned_data["file_type"] == "pdf":
+                    statement_result = statement_services.prepare_bank_statement_upload(
+                        temp_file_path, uploaded_file.name, "manual_upload", {},
+                    )
+                    messages.success(request, "Bank statement queued for processing." if statement_result.should_enqueue else f"Bank statement already exists with status {statement_result.status}.")
+                    return redirect("bank-statements:detail", statement_id=statement_result.statement_id)
                 result = receipt_services.prepare_receipt_upload(
                     ReceiptUploadRequest(
                         user_id=_receipt_upload_user_id(request.user),

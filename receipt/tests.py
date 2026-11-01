@@ -1533,25 +1533,22 @@ class ReceiptManualUploadViewTests(TestCase):
         )
 
     @patch("receipt.views.process_file_task.delay")
-    @patch("receipt.views.receipt_services.prepare_receipt_upload")
-    def test_staff_pdf_upload_enqueues_pdf_processing(self, prepare_receipt_upload, delay):
-        prepare_receipt_upload.return_value = self.service_result(file_type="pdf")
+    @patch("receipt.views.statement_services.prepare_bank_statement_upload")
+    def test_staff_pdf_upload_uses_statement_ingestion(self, prepare_statement_upload, delay):
+        from bank_statement.dataclasses import StatementUploadResult
+        prepare_statement_upload.return_value = StatementUploadResult(
+            "00000000-0000-0000-0000-000000000001", "pending", "created", True,
+            "00000000-0000-0000-0000-000000000002",
+        )
         self.client.force_login(self.create_staff_user())
         uploaded_file = SimpleUploadedFile("statement.pdf", b"%PDF-1.4", content_type="application/pdf")
 
         response = self.client.post(self.upload_url(), {"document": uploaded_file})
 
-        self.assertRedirects(response, self.upload_url())
-        request = prepare_receipt_upload.call_args.args[0]
-        self.assertEqual(request.original_filename, "statement.pdf")
-        self.assertEqual(request.file_type, "pdf")
-        self.assertEqual(request.source_type, "manual_upload")
-        self.assertEqual(request.source_metadata, {})
-        delay.assert_called_once_with(
-            receipt_id="00000000-0000-0000-0000-000000000001",
-            file_path="media/uploads/source.pdf",
-            file_type="pdf",
-        )
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response["Location"], reverse("bank-statements:detail", args=["00000000-0000-0000-0000-000000000001"]))
+        self.assertEqual(prepare_statement_upload.call_args.args[1:], ("statement.pdf", "manual_upload", {}))
+        delay.assert_not_called()
 
     @patch("receipt.views.process_file_task.delay")
     @patch("receipt.views.receipt_services.prepare_receipt_upload")

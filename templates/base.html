@@ -32,6 +32,9 @@
           </li>
           {% if request.user.is_staff %}
             <li class="nav-item">
+              <a class="nav-link {% block bank_statements_nav_class %}{% endblock %}" href="{% url 'bank-statements:list' %}">Bank statements</a>
+            </li>
+            <li class="nav-item">
               <a class="nav-link {% block receipts_nav_class %}{% endblock %}" href="{% url 'receipt-review:list' %}">Receipts</a>
             </li>
             <li class="nav-item">

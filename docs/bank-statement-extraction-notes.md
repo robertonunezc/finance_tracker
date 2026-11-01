@@ -1,6 +1,6 @@
 # Bank statement extraction: design interview notes
 
-Status: interview decisions recorded; proposed design has completed builder review and awaits user confirmation. These notes are not an approved implementation design.
+Status: design and module architecture approved in conversation; implementation is in progress. These notes retain the design interview history.
 
 ## Confirmed decisions
 
@@ -47,7 +47,7 @@ Status: interview decisions recorded; proposed design has completed builder revi
 
 ## Implementation status
 
-No product code has been changed during this interview. Pre-existing working-tree changes are preserved. Implementation begins after the design has been reviewed and confirmed with the user.
+The pure data/validation layer, PDF/OpenAI extraction, persistence/approval workflow, and staff UI have been implemented and tested. Telegram integration and final verification are in progress. Pre-existing unrelated working-tree changes remain preserved.
 
 ## Technical findings
 
@@ -70,7 +70,7 @@ No product code has been changed during this interview. Pre-existing working-tre
 - Q9: Approval with an explicit unverified-balance warning; missing required transaction data and actual balance mismatches block approval (accepted).
 - Q10: Import charges actually posted in this period, preserve installment descriptions, and do not create future installment transactions (accepted).
 
-The implementation proposal is captured in docs/superpowers/specs/2026-10-31-bank-statement-extraction-design.md. Builder review is complete; user confirmation is pending.
+The approved design is captured in docs/superpowers/specs/2026-10-31-bank-statement-extraction-design.md. The user confirmed the module separation before implementation began.
 
 ## Builder review resolutions
 
@@ -86,4 +86,4 @@ After discussing the concrete checks, the user confirmed implementing determinis
 
 The architecture proposal keeps PDF/OpenAI/Pydantic concerns in extract_info/bank_statement/, provider-independent dataclasses in bank_statement/dataclasses.py, pure checks in bank_statement/validation.py, and orchestration/lifecycle/persistence in bank_statement/services.py. Validation returns structured results and is reused on manual corrections without re-extracting. Business-check failures do not cause model retries.
 
-The revised design incorporates the user's proposed non-format retry policy: retry temporary network/rate-limit/server failures, not permanent request/authentication or format failures; format failures alert and stop. Three retries means up to four total attempts per API request, without stacking SDK and application retry loops. Final design confirmation remains pending.
+The approved design incorporates the user's proposed non-format retry policy: retry temporary network/rate-limit/server failures, not permanent request/authentication or format failures; format failures alert and stop. Three retries means up to four total attempts per API request, without stacking SDK and application retry loops.

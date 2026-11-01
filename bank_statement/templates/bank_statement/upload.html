@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}Upload bank statement{% endblock %}
+{% block bank_statements_nav_class %}active{% endblock %}
+{% block content %}
+<div class="mb-4"><p class="eyebrow mb-2">Bank statements</p><h1 class="display-6 fw-bold mb-2">Upload a statement</h1>
+<p class="text-secondary">Choose an MXN credit-card or debit-account PDF with selectable text. Every extraction goes to review before approval.</p></div>
+{% include "bank_statement/_messages.html" %}
+<div class="card app-card border-0"><div class="card-body p-4">
+  <form method="post" enctype="multipart/form-data" class="row g-3 align-items-end">
+    {% csrf_token %}
+    <div class="col-12 col-lg-8"><label class="form-label" for="{{ form.document.id_for_label }}">Statement PDF</label>{{ form.document }}{{ form.document.errors }}</div>
+    <div class="col-12 col-lg-4"><button class="btn btn-dark w-100" type="submit">Upload statement</button></div>
+  </form>
+  <p class="small text-secondary mt-3 mb-0">One account per file. Scanned and password-protected PDFs are not supported.</p>
+</div></div>
+{% endblock %}

@@ -1,0 +1,11 @@
+<tr>
+  <td>{{ row.row_key }}{{ row.date }}{{ row.date.errors }}<div class="small text-secondary mt-1">Posting date</div>{{ row.posting_date }}{{ row.posting_date.errors }}</td>
+  <td>{{ row.description }}{{ row.description.errors }}
+    {% if row.source_text %}<details class="small mt-2"><summary>Source · page {{ row.source_page }}</summary><div class="text-break">{{ row.source_text }}</div></details>{% endif %}
+  </td>
+  <td>{{ row.amount }}{{ row.amount.errors }}</td>
+  <td>{{ row.effect }}{{ row.effect.errors }}</td>
+  <td>{{ row.running_balance }}{{ row.running_balance.errors }}</td>
+  <td>{{ row.reference }}{{ row.reference.errors }}</td>
+  <td><label class="small d-flex gap-2 align-items-center">{{ row.DELETE }} Remove</label>{{ row.non_field_errors }}</td>
+</tr>

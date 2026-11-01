@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Bank statements{% endblock %}
+{% block bank_statements_nav_class %}active{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center gap-3 mb-4">
+  <div><p class="eyebrow mb-2">Accounts and activity</p><h1 class="display-6 fw-bold mb-0">Bank statements</h1></div>
+  <a class="btn btn-dark" href="{% url 'bank-statements:upload' %}">Upload statement</a>
+</div>
+{% include "bank_statement/_messages.html" %}
+<div class="card app-card border-0"><div class="card-body p-0 table-responsive">
+  <table class="table align-middle mb-0">
+    <thead><tr><th>Bank / account</th><th>Period</th><th>Transactions</th><th>Status</th><th></th></tr></thead>
+    <tbody>{% for statement in statements %}
+      <tr><td><strong>{{ statement.bank_name|default:statement.original_filename }}</strong><div class="small text-secondary">{{ statement.account.label|default:statement.account_identifier }}</div></td>
+      <td>{{ statement.period_start|date:"M j, Y"|default:"—" }} – {{ statement.period_end|date:"M j, Y"|default:"—" }}</td>
+      <td>{{ statement.transaction_count }}</td><td><span class="badge text-bg-light">{{ statement.get_status_display }}</span></td>
+      <td><a href="{% url 'bank-statements:detail' statement.pk %}">Open statement</a></td></tr>
+    {% empty %}<tr><td colspan="5" class="p-4 text-secondary">No statements yet. Upload a selectable-text PDF to get started.</td></tr>{% endfor %}</tbody>
+  </table>
+</div></div>
+{% endblock %}

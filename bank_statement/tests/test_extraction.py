@@ -1,6 +1,7 @@
 from copy import deepcopy
 from decimal import Decimal
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -155,3 +156,8 @@ class BankStatementExtractionTests(unittest.TestCase):
         for limits in [{"max_file_bytes": 10}, {"max_pages": 0}, {"max_characters": 10}]:
             with self.subTest(limits=limits), self.assertRaises(UnsupportedPDFError):
                 read_pdf_source(str(self.path), **limits)
+
+    def test_transaction_limit_fails_clearly_instead_of_truncating_rows(self):
+        with patch.dict(os.environ, {"BANK_STATEMENT_MAX_TRANSACTIONS": "1"}):
+            with self.assertRaises(UnsupportedPDFError):
+                extract_bank_statement(str(self.path), client=self.client())

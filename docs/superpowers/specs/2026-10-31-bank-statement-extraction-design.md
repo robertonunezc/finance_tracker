@@ -103,7 +103,7 @@ Copy retained sources beneath MEDIA_ROOT with UUID filenames. Persist a media-re
 
 Extract page text locally with pypdf in layout mode. Number pages and lines before submitting them to OpenAI; keep this exact immutable source for deterministic grounding. No bank allowlist or bank-specific column parser is required. Unknown layouts may create review issues instead of a confidently accepted ledger.
 
-Bound file bytes, page count, extracted text, API input, and response size with named settings. Initial recommended defaults are 20 MB, 50 pages, and 150,000 extracted characters. Exceeding limits fails clearly; it never silently truncates the source. The implementer may tune these limits and request batching before approval of product code, without changing the agreed behavior.
+Bound file bytes, page count, extracted text, API input, transaction count, and response size with named settings. Initial defaults are 20 MB, 50 pages, 150,000 extracted characters, and 1,000 transactions. Align the correction form and request-field limits with that row cap. Exceeding limits fails clearly; it never silently truncates the source.
 
 Use a header/summary extraction plus bounded page-based transaction extraction rather than assuming all transactions fit in one response. Provide adjacent-page context for wrapped rows, but assign each row to the page where it starts. Collect every page's result and preserve source anchors; never deduplicate by date/description/amount, since identical legitimate movements can repeat. Duplicate use of a source row anchor is an extraction issue. Page inventory must account for every source page, including pages with no transaction rows.
 

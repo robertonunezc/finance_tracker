@@ -97,6 +97,8 @@ def extract_bank_statement(pdf_path: str, *, client=None, model=None) -> Extract
                 if row.source and row.source.page != page.number:
                     raise InvalidResponseError("A transaction was assigned to the wrong starting page.")
                 rows.append(row.model_dump(mode="json"))
+                if len(rows) > int(os.getenv("BANK_STATEMENT_MAX_TRANSACTIONS", 1000)):
+                    raise UnsupportedPDFError("The statement exceeds the configured transaction limit; no rows were truncated.")
         payload = header.model_dump(mode="json")
         payload.update(transactions=rows, processed_pages=[page.number for page in source.pages])
         try:
