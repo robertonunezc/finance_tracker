@@ -12,7 +12,7 @@ from openai import OpenAI
 
 from bank_statement.dataclasses import statement_to_payload
 from bank_statement.tests.fixtures import CARD_TEXT, card_statement
-from bank_statement.tests.pdf_fixtures import write_pdf
+from bank_statement.tests.pdf_fixtures import add_raster_image, write_pdf
 from extract_info.bank_statement import (
     APIExtractionError, IncompleteResponseError, InvalidResponseError,
     RefusalError, UnsupportedPDFError, extract_bank_statement,
@@ -161,3 +161,23 @@ class BankStatementExtractionTests(unittest.TestCase):
         with patch.dict(os.environ, {"BANK_STATEMENT_MAX_TRANSACTIONS": "1"}):
             with self.assertRaises(UnsupportedPDFError):
                 extract_bank_statement(str(self.path), client=self.client())
+
+    def test_large_scan_with_only_selectable_page_number_is_rejected(self):
+        write_pdf(self.path, ["Page 2 of 2"])
+        add_raster_image(self.path)
+        with self.assertRaises(UnsupportedPDFError):
+            read_pdf_source(str(self.path))
+
+    def test_large_scan_nested_inside_a_form_is_also_rejected(self):
+        write_pdf(self.path, ["Page 2 of 2"])
+        add_raster_image(self.path, wrap_in_form=True)
+        with self.assertRaises(UnsupportedPDFError):
+            read_pdf_source(str(self.path))
+
+    def test_small_bank_logo_does_not_reject_readable_transaction_text(self):
+        add_raster_image(self.path, box=(500, 745, 60, 30))
+        self.assertIn("TIENDA CARGO 2000.00", read_pdf_source(str(self.path)).pages[0].text)
+
+    def test_background_image_with_a_readable_text_layer_is_supported(self):
+        add_raster_image(self.path, box=(20, 100, 560, 680))
+        self.assertIn("TIENDA CARGO 2000.00", read_pdf_source(str(self.path)).pages[0].text)

@@ -93,6 +93,7 @@ class BankStatementViewTests(TestCase):
         statement.refresh_from_db()
         self.assertEqual(statement.status, "approved")
         self.assertContains(response, "insufficient comparable information")
+        self.assertContains(response, "These figures describe total installment debt")
         self.assertNotContains(response, 'name="rows-0-amount"')
 
     def test_a_missing_transaction_can_be_added_without_editing_json(self):
@@ -151,3 +152,30 @@ class BankStatementViewTests(TestCase):
         self.assertEqual(b"".join(response.streaming_content), self.path.read_bytes())
         BankStatement.objects.filter(pk=statement.pk).update(source_key="../outside.pdf")
         self.assertEqual(self.client.get(url).status_code, 404)
+
+    def test_pdf_download_is_available_without_a_builtin_browser_viewer(self):
+        statement = self.processed()
+        response = self.client.get(reverse("bank-statements:source", args=[statement.pk]) + "?download=1")
+        self.assertIn("attachment", response["Content-Disposition"])
+        self.assertEqual(b"".join(response.streaming_content), self.path.read_bytes())
+
+    def test_saved_invalidation_shows_original_value_reason_and_source_on_reload(self):
+        statement = self.processed()
+        data = self.form_data(statement)
+        data.update(closing_balance="", balance_basis="unknown", invalidation_reason="This printed balance includes future installments.")
+        self.assertEqual(self.client.post(self.detail_url(statement), data).status_code, 302)
+        response = self.client.get(self.detail_url(statement))
+        self.assertContains(response, "Invalidated checks and values")
+        self.assertContains(response, "This printed balance includes future installments.")
+        self.assertContains(response, "9000.00")
+        self.assertContains(response, "SALDO AL CORTE")
+        self.assertContains(response, "statement-reviewer")
+
+    def test_manual_field_provenance_is_distinguished_from_original_extraction(self):
+        statement = self.processed()
+        data = self.form_data(statement)
+        data.update({"rows-0-amount": "2500.00", "closing_balance": "9500.00", "total_increases": "2500.00"})
+        response = self.client.post(self.detail_url(statement), data, follow=True)
+        self.assertContains(response, "Corrected manually")
+        self.assertContains(response, "Original extracted value: 2000.00")
+        self.assertContains(response, "Correction history")

@@ -1,7 +1,7 @@
 """Generate small, non-sensitive PDFs without adding a test-only PDF library."""
 
-from pypdf import PdfWriter
-from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+from pypdf import PdfReader, PdfWriter
+from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject, NumberObject
 
 
 def write_pdf(path, pages, *, password=None):
@@ -28,5 +28,34 @@ def write_pdf(path, pages, *, password=None):
         page[NameObject("/Contents")] = writer._add_object(stream)
     if password:
         writer.encrypt(password)
+    writer.write(path)
+
+
+def add_raster_image(path, *, box=(35, 70, 540, 650), wrap_in_form=False):
+    writer = PdfWriter()
+    writer.append_pages_from_reader(PdfReader(path))
+    page = writer.pages[0]
+    image = DecodedStreamObject()
+    image.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Image"),
+                  NameObject("/Width"): NumberObject(100), NameObject("/Height"): NumberObject(100),
+                  NameObject("/ColorSpace"): NameObject("/DeviceRGB"), NameObject("/BitsPerComponent"): NumberObject(8)})
+    image.set_data(b"\xff" * 30000)
+    image_ref = writer._add_object(image)
+    x, y, width, height = box
+    command = f"q {width} 0 0 {height} {x} {y} cm /Scan Do Q\n".encode()
+    resources = page["/Resources"]
+    if wrap_in_form:
+        form = DecodedStreamObject()
+        form.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Form"),
+                     NameObject("/BBox"): ArrayObject([NumberObject(0), NumberObject(0), NumberObject(612), NumberObject(792)]),
+                     NameObject("/Resources"): DictionaryObject({NameObject("/XObject"): DictionaryObject({NameObject("/Scan"): image_ref})})})
+        form.set_data(command)
+        resources[NameObject("/XObject")] = DictionaryObject({NameObject("/ScanForm"): writer._add_object(form)})
+        command = b"q /ScanForm Do Q\n"
+    else:
+        resources[NameObject("/XObject")] = DictionaryObject({NameObject("/Scan"): image_ref})
+    stream = DecodedStreamObject()
+    stream.set_data(command + page.get_contents().get_data())
+    page[NameObject("/Contents")] = writer._add_object(stream)
     writer.write(path)
 

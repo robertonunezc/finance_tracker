@@ -1,11 +1,13 @@
 <tr>
-  <td>{{ row.row_key }}{{ row.date }}{{ row.date.errors }}<div class="small text-secondary mt-1">Posting date</div>{{ row.posting_date }}{{ row.posting_date.errors }}</td>
+  <td>{{ row.row_key }}{{ row.date }}{{ row.date.errors }}{% if row.date.help_text %}<div class="small text-secondary">{{ row.date.help_text }}</div>{% endif %}<div class="small text-secondary mt-1">Posting date</div>{{ row.posting_date }}{{ row.posting_date.errors }}</td>
   <td>{{ row.description }}{{ row.description.errors }}
+    {% if row.description.help_text %}<div class="small text-secondary">{{ row.description.help_text }}</div>{% endif %}
     {% if row.source_text %}<details class="small mt-2"><summary>Source · page {{ row.source_page }}</summary><div class="text-break">{{ row.source_text }}</div></details>{% endif %}
+    <label class="small d-flex gap-2 align-items-center mt-2">{{ row.verify_source }} Verified against PDF</label>
   </td>
-  <td>{{ row.amount }}{{ row.amount.errors }}</td>
-  <td>{{ row.effect }}{{ row.effect.errors }}</td>
-  <td>{{ row.running_balance }}{{ row.running_balance.errors }}</td>
+  <td>{{ row.amount }}{{ row.amount.errors }}{% if row.amount.help_text %}<div class="small text-secondary">{{ row.amount.help_text }}</div>{% endif %}</td>
+  <td>{{ row.effect }}{{ row.effect.errors }}{% if row.effect.help_text %}<div class="small text-secondary">{{ row.effect.help_text }}</div>{% endif %}</td>
+  <td>{{ row.running_balance }}{{ row.running_balance.errors }}{% if row.running_balance.help_text %}<div class="small text-secondary">{{ row.running_balance.help_text }}</div>{% endif %}</td>
   <td>{{ row.reference }}{{ row.reference.errors }}</td>
   <td><label class="small d-flex gap-2 align-items-center">{{ row.DELETE }} Remove</label>{{ row.non_field_errors }}</td>
 </tr>

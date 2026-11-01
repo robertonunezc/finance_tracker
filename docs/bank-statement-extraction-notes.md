@@ -1,6 +1,6 @@
 # Bank statement extraction: design interview notes
 
-Status: design and module architecture approved in conversation; implementation is in progress. These notes retain the design interview history.
+Status: design and module architecture approved in conversation; implementation is complete and verified. These notes retain the design interview history.
 
 ## Confirmed decisions
 
@@ -31,23 +31,23 @@ Status: design and module architecture approved in conversation; implementation 
 ## Design tree
 
 - Release outcome: saved, reviewable bank transactions (settled).
-  - Statement/account metadata and transaction fields (specified in the proposed design; confirmation pending).
+  - Statement/account metadata and transaction fields (implemented and verified).
   - Mandatory manual approval and correction of blocking issues; missing reconciliation information is a warning (settled).
-  - Bank transaction persistence, duplicate handling, and failed-attempt retry (specified in the proposed design; confirmation pending).
+  - Bank transaction persistence, duplicate handling, and failed-attempt retry (implemented and verified).
 - Supported input: multiple banks, MXN, selectable-text PDFs (settled).
   - Both credit cards and debit accounts; credit cards are primary (settled).
-  - Missing evidence, unsupported documents, and validation failures (specified in the proposed design; confirmation pending).
+  - Missing evidence, unsupported documents, and validation failures (implemented and verified).
 - Entry points: browser and Telegram (settled).
   - One finance owner shared across sources, separate bank accounts (settled).
-  - Account identification and upload routing (specified in the proposed design; confirmation pending).
+  - Account identification and upload routing (implemented and verified).
 - Extraction: OpenAI plus typed response validation and deterministic checks (settled).
   - Pydantic response schemas and application dataclasses (settled).
-  - Required fields, monetary direction, and reconciliation checks (specified in the proposed design; confirmation pending).
-  - PDF-to-API approach and incomplete-result handling (specified in the proposed design; confirmation pending).
+  - Required fields, monetary direction, and reconciliation checks (implemented and verified).
+  - PDF-to-API approach and incomplete-result handling (implemented and verified).
 
 ## Implementation status
 
-The pure data/validation layer, PDF/OpenAI extraction, persistence/approval workflow, and staff UI have been implemented and tested. Telegram integration and final verification are in progress. Pre-existing unrelated working-tree changes remain preserved.
+The pure data/validation layer, PDF/OpenAI extraction, persistence/approval workflow, staff UI, and Telegram integration have been implemented and verified. Pre-existing unrelated working-tree changes remain preserved.
 
 ## Technical findings
 
@@ -76,7 +76,7 @@ The approved design is captured in docs/superpowers/specs/2026-10-31-bank-statem
 
 - Check only printed aggregate increases/decreases, not category-level purchases/fees/interest/refund subtotals; categorization is deferred.
 - Preserve grounded reconciliation operands as binding until corrected or explicitly invalidated by a reviewer with a source reference and reason. Removing a balance cannot silently turn a mismatch into an unavailable-data warning.
-- These clarifications enforce already agreed scope and validation behavior. The full design, including builder recommendations, still needs user confirmation.
+- These clarifications enforce already agreed scope and validation behavior. These recommendations were included in the subsequently approved design.
 
 ## Subsequent extraction and architecture clarification
 
@@ -87,3 +87,13 @@ After discussing the concrete checks, the user confirmed implementing determinis
 The architecture proposal keeps PDF/OpenAI/Pydantic concerns in extract_info/bank_statement/, provider-independent dataclasses in bank_statement/dataclasses.py, pure checks in bank_statement/validation.py, and orchestration/lifecycle/persistence in bank_statement/services.py. Validation returns structured results and is reused on manual corrections without re-extracting. Business-check failures do not cause model retries.
 
 The approved design incorporates the user's proposed non-format retry policy: retry temporary network/rate-limit/server failures, not permanent request/authentication or format failures; format failures alert and stop. Three retries means up to four total attempts per API request, without stacking SDK and application retry loops.
+
+## Final verification — 2026-11-01
+
+- Full Django suite: 210 tests passed; system checks and migration consistency checks passed.
+- Pure validation imports without Django or OpenAI.
+- Fresh final review identified four approval/coverage gaps; each was reproduced with a failing test and fixed in one pass. Stable row identity preserves model evidence, running-balance/order invalidation is audited, large unreadable raster regions are rejected, and saved provenance is visible in review.
+- Browser QA used a disposable database and synthetic statement. Draft saving, row addition, mismatch blocking, corrected approval, read-only approved rows, and the staff upload page were checked. PDF downloads are available for browsers without an inline PDF viewer.
+- Source-specific notification failures leave saved extraction unchanged. No live bank document or paid OpenAI extraction was used for the new tests.
+- Approved statements remain outside receipt reports; categorization, cross-statement merging, OCR, and measured real-bank extraction accuracy remain deferred as agreed.
+- Setup and configuration are documented in docs/bank-statement-extraction.md.

@@ -43,6 +43,8 @@ Statuses are pending, processing, needs_review, approved, and failed. Model outp
 
 BankTransaction belongs to exactly one statement and preserves source order and provenance. Draft fields may be null where the source/model omitted them; the original raw extraction remains available. Required fields must be valid before approval. Transactions inherit approval state from their statement.
 
+Each candidate also has a stable business-assigned row identity independent of source evidence. Saving an unchanged candidate preserves its existing provenance even if its source anchor is missing. Explicit manual source verification requires a reviewer action and reason.
+
 Keep approved statements immutable in this release. Re-uploading a completed/approved source returns its existing statement. Failed processing can be retried; general reprocessing of reviewed/approved data and deletion workflows are deferred.
 
 ## Response contract and dataclasses
@@ -92,6 +94,8 @@ When comparable opening/closing balances and complete movements are available, r
 An actual mismatch is blocking. Missing sufficient comparable balance information produces a visible balance_not_verified warning and allows manual approval, as agreed. A reviewer cannot force an actual mismatch through approval; they must correct the data or the erroneously selected balance basis with an audited correction and rerun validation.
 
 Previously grounded balances/totals remain binding operands until corrected or explicitly invalidated. Merely deleting a value or changing its basis to unknown must not turn a blocking mismatch into an ordinary missing-data warning. To invalidate an incorrectly selected operand, an authenticated reviewer must record why the printed figure is inapplicable, with its source reference; preserve the old value and issue in the correction audit. If that leaves genuinely insufficient comparable information, the result becomes unverified with the invalidation visible at approval. This is an explicit correction of extraction semantics, not a force-approve control.
+
+This protection includes grounded running balances and changes that disable their established ordering checks. Saved invalidations, original evidence, reasons, prior findings, and per-field manual provenance remain visible after reload and at approval.
 
 Do not require a nonempty transaction list unconditionally: a zero-activity statement can be reviewed and approved when the source explicitly supports no activity. An empty extraction without such evidence is blocking. Arithmetic and evidence checks cannot prove that every row was read correctly; mandatory human review remains part of acceptance.
 

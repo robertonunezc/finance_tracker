@@ -46,6 +46,7 @@ class TransactionData:
     reference: ExtractedValue[str] = field(default_factory=ExtractedValue)
     source: Evidence | None = None
     entry_type: str = "posted"
+    row_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -155,6 +156,7 @@ def statement_from_payload(payload: dict[str, Any]) -> StatementData:
             **row,
             source=Evidence(**raw["source"]) if raw.get("source") else None,
             entry_type=raw.get("entry_type", "posted"),
+            row_id=raw.get("row_id", ""),
         ))
     return StatementData(
         **fields,

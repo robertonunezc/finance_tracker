@@ -1,6 +1,7 @@
 """Statement business workflow. Extraction and validation remain separate."""
 
 from datetime import timedelta
+from dataclasses import replace
 import hashlib
 import logging
 from pathlib import Path
@@ -134,18 +135,21 @@ def process_bank_statement(statement_id, attempt_id):
         record.save()
     try:
         extraction = extract_bank_statement(str(statement_source_path(record)))
-        validation = validate_bank_statement(extraction.statement, extraction.source)
+        statement = replace(extraction.statement, transactions=tuple(
+            replace(row, row_id=uuid.uuid4().hex) for row in extraction.statement.transactions
+        ))
+        validation = validate_bank_statement(statement, extraction.source)
         with transaction.atomic():
             record = BankStatement.objects.select_for_update().get(pk=statement_id)
             if record.status != "processing" or str(record.attempt_id) != str(attempt_id):
                 return False
-            validation = contextual_validation(record, extraction.statement, validation)
+            validation = contextual_validation(record, statement, validation)
             record.raw_extraction = extraction.raw_extraction
-            record.extraction_payload = statement_to_payload(extraction.statement)
+            record.extraction_payload = statement_to_payload(statement)
             record.corrected_payload = None
             record.source_pages = source_to_payload(extraction.source)
             record.initial_validation = record.validation_result = validation.to_payload()
-            save_candidate_rows(record, extraction.statement, validation)
+            save_candidate_rows(record, statement, validation)
             record.status = "needs_review"
             record.processing_started_at = None
             record.error_code = record.error_message = ""

@@ -10,7 +10,7 @@ from unittest.mock import patch
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
-from bank_statement.dataclasses import ExtractionResult, ExtractedValue
+from bank_statement.dataclasses import Evidence, ExtractionResult, ExtractedValue, SourceDocument, SourcePage
 from bank_statement.models import BankAccount, BankStatement, BankTransaction
 from bank_statement import services
 from bank_statement.tests.fixtures import CARD_TEXT, card_statement
@@ -168,6 +168,63 @@ class BankStatementServiceTests(TestCase):
         result = self.approve(statement)
         self.assertIn("account_mismatch", {item.code for item in result.issues})
         self.assertEqual(BankStatement.objects.get(pk=statement.pk).status, "needs_review")
+
+    def test_unchanged_approval_preserves_missing_model_evidence_blockers(self):
+        uploaded = self.upload()
+        extracted = self.extraction()
+        row = replace(extracted.statement.transactions[0], source=None, amount=replace(extracted.statement.transactions[0].amount, evidence=None))
+        extracted = replace(extracted, statement=replace(extracted.statement, transactions=(row, extracted.statement.transactions[1])))
+        with patch("bank_statement.services.extract_bank_statement", return_value=extracted):
+            services.process_bank_statement(uploaded.statement_id, uploaded.attempt_id)
+        statement = BankStatement.objects.get(pk=uploaded.statement_id)
+        result = self.approve(statement)
+        self.assertIn("missing_evidence", {item.code for item in result.issues})
+        statement.refresh_from_db()
+        self.assertEqual(statement.status, "needs_review")
+        self.assertEqual(statement.corrected_payload["transactions"][0]["amount"]["origin"], "model")
+
+    def test_explicit_manual_source_confirmation_requires_a_reason(self):
+        statement = self.processed()
+        payload = deepcopy(statement.extraction_payload)
+        payload["transactions"][0]["verify_source"] = True
+        with self.assertRaises(services.InvalidCorrectionError):
+            self.approve(statement, payload=payload)
+        self.assertFalse(self.approve(statement, payload=payload, reason="Checked this row against the original PDF.").has_blocking_issues)
+
+    def running_balance_mismatch(self):
+        uploaded = self.upload()
+        extracted = self.extraction()
+        text = extracted.source.pages[0].text + "\nSALDO MOVIMIENTO 11500.00"
+        row = replace(extracted.statement.transactions[0], running_balance=ExtractedValue(Decimal("11500.00"), Evidence(1, 8, 8, "SALDO MOVIMIENTO 11500.00")))
+        extracted = replace(extracted, source=SourceDocument((SourcePage(1, text),)), statement=replace(extracted.statement, transaction_order="ascending", transactions=(row, extracted.statement.transactions[1])))
+        with patch("bank_statement.services.extract_bank_statement", return_value=extracted):
+            services.process_bank_statement(uploaded.statement_id, uploaded.attempt_id)
+        statement = BankStatement.objects.get(pk=uploaded.statement_id)
+        self.assertIn("running_balance_mismatch", {item["code"] for item in statement.validation_result["issues"]})
+        return statement
+
+    def test_grounded_running_balance_cannot_be_erased_without_invalidation(self):
+        statement = self.running_balance_mismatch()
+        payload = deepcopy(statement.extraction_payload)
+        payload["transactions"][0]["running_balance"]["value"] = None
+        with self.assertRaises(services.InvalidCorrectionError):
+            self.approve(statement, payload=payload)
+        result = self.approve(statement, payload=payload, reason="This printed figure uses a different balance basis.")
+        self.assertFalse(result.has_blocking_issues, result.issues)
+        statement.refresh_from_db()
+        self.assertTrue(any("running_balance" in key for key in statement.invalidated_operands))
+
+    def test_established_running_balance_order_cannot_be_disabled_without_reason(self):
+        statement = self.running_balance_mismatch()
+        payload = deepcopy(statement.extraction_payload)
+        payload["transaction_order"] = "unknown"
+        with self.assertRaises(services.InvalidCorrectionError):
+            self.approve(statement, payload=payload)
+        result = self.approve(statement, payload=payload, reason="The printed posting order is ambiguous.")
+        self.assertFalse(result.has_blocking_issues, result.issues)
+        statement.refresh_from_db()
+        self.assertIn("transaction_order", statement.invalidated_operands)
+        self.assertTrue(statement.invalidated_operands["transaction_order"]["prior_findings"])
 
     def test_source_path_must_stay_inside_managed_statement_storage(self):
         statement = self.processed()

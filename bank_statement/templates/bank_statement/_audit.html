@@ -1,0 +1,27 @@
+{% if invalidations %}
+<section class="card app-card border-0 mb-4"><div class="card-body p-3 p-lg-4">
+  <h2 class="h5">Invalidated checks and values</h2>
+  <p class="small text-secondary">These printed values or checks were explicitly set aside during review. Their original evidence and reasons remain part of approval.</p>
+  {% for item in invalidations %}<div class="border-top pt-3 mt-3">
+    <strong>{{ item.label }}</strong> · Original value: {{ item.original_value }}
+    <p class="mb-1">{{ item.reason }}</p>
+    <p class="small text-secondary mb-2">Recorded by {{ item.reviewer }} · {{ item.at }}</p>
+    {% for source in item.evidence %}<blockquote class="small mb-2">Page {{ source.page }}, lines {{ source.start_line }}–{{ source.end_line }}: {{ source.text }}</blockquote>{% endfor %}
+    {% for finding in item.prior_findings %}<div class="small">Prior finding: {{ finding.message }}</div>{% endfor %}
+  </div>{% endfor %}
+</div></section>
+{% endif %}
+{% if manual_fields %}
+<details class="mb-4"><summary>Values corrected or verified manually</summary>
+  <ul class="mt-2">{% for item in manual_fields %}<li><strong>{{ item.label }}:</strong> {{ item.value }} · Original extracted value: {{ item.original }}{% if item.note %}<br><span class="small text-secondary">{{ item.note }}</span>{% endif %}</li>{% endfor %}</ul>
+</details>
+{% endif %}
+{% if history %}
+<details class="mb-4"><summary>Correction history ({{ history|length }})</summary>
+  {% for entry in history %}<div class="border-top pt-3 mt-3">
+    <strong>{{ entry.reviewer }}</strong> · {{ entry.when|date:"M j, Y H:i" }} · {% if entry.approved %}Approved{% elif entry.action == 'approve' %}Approval requested{% else %}Draft saved{% endif %}
+    {% if entry.invalidation_reason %}<p class="mb-1">{{ entry.invalidation_reason }}</p>{% endif %}
+    <ul class="small mb-0">{% for change in entry.changes %}<li>{{ change }}</li>{% empty %}<li>No value changes; validation was rerun.</li>{% endfor %}</ul>
+  </div>{% endfor %}
+</details>
+{% endif %}

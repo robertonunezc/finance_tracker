@@ -15,6 +15,7 @@ from bank_statement import services
 from bank_statement.forms import StatementReviewForm, StatementUploadForm, TransactionFormSet, corrected_payload, header_initial, rows_initial
 from bank_statement.models import BankAccount, BankStatement
 from ._persistence import masked_identifier
+from ._presentation import review_presentation
 
 
 def _owner():
@@ -100,9 +101,11 @@ def detail(request, statement_id):
         source = (current_rows[index].get("source") or {}) if index < len(current_rows) else {}
         row.source_text = source.get("text", "")
         row.source_page = source.get("page")
+    presentation = review_presentation(record, payload, header, rows.forms)
     return render(request, "bank_statement/detail.html", {
         "statement": record, "editable": editable, "header_form": header, "row_forms": rows,
         "issues": record.validation_result.get("issues", []),
+        **presentation,
     }, status=status)
 
 
@@ -116,4 +119,4 @@ def source(request, statement_id):
         raise Http404("Statement source is not available.")
     if not path.is_file():
         raise Http404("Statement source is not available.")
-    return FileResponse(path.open("rb"), content_type="application/pdf", filename="statement.pdf")
+    return FileResponse(path.open("rb"), content_type="application/pdf", filename="statement.pdf", as_attachment=request.GET.get("download") == "1")

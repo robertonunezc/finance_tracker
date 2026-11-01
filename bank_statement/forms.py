@@ -45,7 +45,7 @@ class StatementReviewForm(forms.Form):
     account = forms.ModelChoiceField(queryset=BankAccount.objects.none(), required=False, label="Confirmed bank account")
     new_account_label = forms.CharField(required=False, max_length=128, label="Or create an account with this name")
     invalidation_reason = forms.CharField(required=False, max_length=2000, widget=forms.Textarea(attrs={"rows": 2}),
-                                         label="Reason for invalidating a printed balance or total")
+                                         label="Reason for a source correction or disabling a printed balance check")
 
     def __init__(self, *args, owner_key, **kwargs):
         super().__init__(*args, **kwargs)
@@ -74,6 +74,7 @@ class TransactionReviewForm(forms.Form):
     effect = forms.ChoiceField(required=False, choices=[("", "Choose effect"), ("increase", "Increase balance / debt"), ("decrease", "Decrease balance / debt")])
     running_balance = forms.DecimalField(required=False, max_digits=18, decimal_places=2)
     reference = forms.CharField(required=False)
+    verify_source = forms.BooleanField(required=False, label="I verified this row against the PDF")
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -128,6 +129,7 @@ def corrected_payload(current, header, row_forms):
         for name in ("date", "posting_date", "description", "amount", "effect", "running_balance", "reference"):
             row.setdefault(name, {"value": None, "evidence": None})
             row[name]["value"] = _serialize(item.get(name))
+        row["verify_source"] = bool(item.get("verify_source"))
         rows.append(row)
     payload["transactions"] = rows
     return payload
