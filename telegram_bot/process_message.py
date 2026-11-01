@@ -16,9 +16,12 @@ from extract_info.tasks import process_file_task
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes, CallbackQueryHandler
 from asgiref.sync import sync_to_async
+from django.conf import settings
 from handle_files.services.upload import UploadServiceFactory
 from receipt.models import STATUS_CHOICES, Receipt, ReceiptItem, Category
 from receipt import services as receipt_services
+from bank_statement import services as statement_services
+from bank_statement.notifications import review_url
 from receipt.dataclasses import ReceiptData, ReceiptItem as ReceiptItemData, ReceiptUploadRequest
 from jose import jwt
 from datetime import datetime, timedelta
@@ -264,4 +267,47 @@ async def process_voice_message(update: Update, context: ContextTypes.DEFAULT_TY
 
 
 async def process_bank_statement(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Not enabled yet. 🏦")
+    if not await authenticate_user(update, context):
+        return
+    document = update.message.document
+    if document is None:
+        await update.message.reply_text("Send a PDF bank statement with selectable text.")
+        return
+    limit = getattr(settings, "BANK_STATEMENT_MAX_FILE_BYTES", 20 * 1024 * 1024)
+    if getattr(document, "file_size", None) and document.file_size > limit:
+        await update.message.reply_text("The PDF exceeds the statement upload limit.")
+        return
+    temp_path = None
+    try:
+        remote_file = await context.bot.get_file(document.file_id)
+        with io.BytesIO() as content:
+            await remote_file.download_to_memory(out=content)
+            if content.getbuffer().nbytes > limit:
+                raise ValueError("The PDF exceeds the statement upload limit.")
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as handle:
+                temp_path = handle.name
+                handle.write(content.getvalue())
+        chat_id = update.effective_chat.id if update.effective_chat else update.message.chat_id
+        result = await sync_to_async(statement_services.prepare_bank_statement_upload)(
+            temp_path, document.file_name or f"{document.file_id}.pdf", "telegram",
+            {"chat_id": chat_id, "uploader_id": update.effective_user.id},
+        )
+        if result.should_enqueue:
+            text = f"Bank statement queued for processing.\nStatement ID: {result.statement_id}\nEvery extraction requires manual review."
+        else:
+            text = f"This bank statement already exists.\nStatement ID: {result.statement_id}\nStatus: {result.status.replace('_', ' ')}"
+        link = review_url(result.statement_id)
+        if link:
+            text += f"\nReview: {link}"
+        await update.message.reply_text(text)
+    except (ValueError, statement_services.StatementDispatchError) as exc:
+        await update.message.reply_text(f"Could not process the bank statement: {exc}")
+    except Exception as exc:
+        logger.error("Telegram statement upload failed (%s)", type(exc).__name__)
+        await update.message.reply_text("Could not upload the bank statement. Please try again.")
+    finally:
+        if temp_path:
+            try:
+                Path(temp_path).unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Could not remove a temporary statement download.")

@@ -57,3 +57,33 @@ def _receipt_issue_count(receipt) -> int:
         return len(receipt.extraction_review.issues or [])
     except ReceiptExtractionReview.DoesNotExist:
         return 0
+
+
+def build_bank_statement_processed_message(statement) -> str:
+    from bank_statement.notifications import review_url
+
+    if statement.status == "failed":
+        text = "Failed to process bank statement."
+        if statement.error_code == "invalid_response":
+            text += "\nOpenAI returned an invalid response format."
+        elif statement.error_message:
+            text += f"\n{statement.error_message}"
+    else:
+        text = "Bank statement needs review." if statement.status == "needs_review" else "Bank statement approved."
+        text += f"\nBank: {statement.bank_name[:120]}\nTransactions: {statement.transactions.count()}"
+        text += f"\nFindings: {len(statement.validation_result.get('issues', []))}"
+    text += f"\nStatement ID: {statement.pk}"
+    link = review_url(statement.pk)
+    text += f"\nReview: {link}" if link else "\nOpen Bank statements in the web app to review."
+    return text
+
+
+def send_bank_statement_processed_notification(statement) -> bool:
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    chat_id = (statement.source_metadata or {}).get("chat_id")
+    if not token or chat_id in (None, ""):
+        logger.warning("Skipping Telegram notification for statement %s: missing token or chat", statement.pk)
+        return False
+    bot = Bot(token=token)
+    asyncio.run(bot.send_message(chat_id=chat_id, text=build_bank_statement_processed_message(statement)))
+    return True
