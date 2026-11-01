@@ -62,6 +62,7 @@ INSTALLED_APPS = [
     'extract_info',
     'user',
     'receipt',
+    'bank_statement',
     'handle_files',
     'telegram_bot',
     'reports',
@@ -151,6 +152,11 @@ STATICFILES_DIRS = [BASE_DIR / 'static']
 STATIC_ROOT = BASE_DIR / 'staticfiles'
 MEDIA_URL = 'media/'
 MEDIA_ROOT = BASE_DIR / 'media'
+
+BANK_STATEMENT_FINANCE_OWNER = os.environ.get("BANK_STATEMENT_FINANCE_OWNER", "personal")
+BANK_STATEMENT_MAX_FILE_BYTES = int(os.environ.get("BANK_STATEMENT_MAX_FILE_BYTES", 20 * 1024 * 1024))
+BANK_STATEMENT_PROCESSING_TIMEOUT = int(os.environ.get("BANK_STATEMENT_PROCESSING_TIMEOUT", 900))
+APPLICATION_BASE_URL = os.environ.get("APPLICATION_BASE_URL", "").rstrip("/")
 
 # Celery Configuration
 CELERY_BROKER_URL = os.environ.get("CELERY_BROKER_URL", "redis://localhost:6379/0")

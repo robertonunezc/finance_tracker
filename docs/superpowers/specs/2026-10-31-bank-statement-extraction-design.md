@@ -65,6 +65,8 @@ Use frozen application dataclasses for extracted source pages, statement metadat
 
 ## Module architecture
 
+See [the architecture diagram](../../architecture/bank-statement-extraction.md) for module relationships and processing/error ownership.
+
 Keep extraction, deterministic validation, and business orchestration as distinct modules with small interfaces. The user explicitly confirmed that deterministic validations should be implemented in a separate layer, rather than leaving evaluation as a placeholder.
 
 - extract_info/bank_statement/ owns PDF text reading, Pydantic response schemas, prompts, OpenAI calls, response parsing, and transient API retries. Its public interface is extract_bank_statement(pdf_path, dependencies) -> ExtractionResult. Hide batching and provider details behind this interface. ExtractionResult contains domain dataclasses, independently read source pages, and the original response for audit. Return typed extraction failures for malformed/refused/incomplete responses; do not decide review or approval status here.
