@@ -22,8 +22,6 @@ async def route_incoming_message(update: Update, context: ContextTypes.DEFAULT_T
         
         # If it's a PDF, we can check basic metadata or handle it as a statement
         if mime_type == "application/pdf":
-            # OPTIONAL: Add a quick check here if you want to inspect page counts 
-            # or names (e.g., 'statement' in filename), otherwise default to statement
             await process_bank_statement(update, context)
             return
             

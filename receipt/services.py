@@ -252,6 +252,7 @@ def update_receipt(receipt_id: str, **kwargs) -> ReceiptData:
         source_type=receipt.source_type,
         source_metadata=receipt.source_metadata or {},
     )
+
 def get_receipt_by_id(receipt_id: str) -> Optional[ReceiptData]:
     """
     Retrieve a receipt by its ID.
@@ -274,6 +275,7 @@ def get_receipt_by_id(receipt_id: str) -> Optional[ReceiptData]:
         )
     except Receipt.DoesNotExist:
         return None
+
 def list_receipts_by_user(user_id: str) -> List[ReceiptData]:
     """
     List all receipts for a given user.

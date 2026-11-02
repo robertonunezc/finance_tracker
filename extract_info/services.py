@@ -28,6 +28,7 @@ Common item columns:
 - CANT, CANTIDAD, CANT. -> quantity. This may be a decimal weight such as 0.545, 2.065, or 3.865.
 - DESCRIPCION, ARTICULO, PRODUCTO -> raw item name
 - PRECIO, PRICE, P.U., UNIT PRICE -> unit_price
+- PRECIO DESCUENTO, UNIT PRICE DISCOUNT, PRECIO PROMOCIONAL -> unit_price_discount
 - TOTAL, IMPORTE -> line_total
 - The item name and receipt context -> category
 For each product row, extract values by matching the row values to the detected column positions.
@@ -37,6 +38,7 @@ For the store name, prefer the canonical commercial name that appears on the rec
 For product items, line_total means the row total for that item. If the TOTAL or IMPORTE column is present, always use it as line_total.
 If TOTAL/IMPORTE is not present but unit price and quantity are visible, calculate line_total as quantity multiplied by unit_price and use the full row as source_text with lower confidence.
 unit_price means the single-item price from PRECIO, PRICE, P.U., or UNIT PRICE. If no unit price column is present, return null for unit_price.
+unit_price_discount means the discounted price from PRECIO DESCUENTO, UNIT PRICE DISCOUNT, or PRECIO PROMOCIONAL. If no discount price column is present, return null for unit_price_discount.
 If a row has quantity, unit_price, and line_total, verify line_total is approximately quantity multiplied by unit_price.
 Examples:
 - "0.545 AGUACATE KG ... PRECIO 39.80 TOTAL 21.69" -> quantity 0.545, unit_price 39.80, line_total 21.69.
@@ -94,6 +96,10 @@ class Item(BaseModel):
     )
     quantity: QuantityExtractionField = Field(description="Quantity from CANT or CANTIDAD. Preserve decimal weights exactly. Use 1 only when quantity is not visible.")
     category: CategoryExtractionField = Field(description="Best category key for the item")
+    unit_price_discount: Optional[AmountExtractionField] = Field(
+        default=None,
+        description="Discounted price from PRECIO DESCUENTO, UNIT PRICE DISCOUNT, or PRECIO PROMOCIONAL. Return null when no discount price is visible.",
+    )
 
 class Ticket(BaseModel):
     items: List[Item] = Field(description="List of items found in the ticket")

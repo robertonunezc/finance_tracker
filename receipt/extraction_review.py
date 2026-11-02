@@ -111,6 +111,7 @@ def build_extraction_payload(
                     "line_total": _coerce_field(_object_item_line_total(item)),
                     "quantity": _coerce_field(getattr(item, "quantity", 1)),
                     "category": _coerce_field(getattr(item, "category", Category.OTHER)),
+                    "unit_price_discount": _coerce_field(getattr(item, "unit_price_discount", None)),
                 }
                 for item in getattr(ticket, "items", []) or []
             ],
@@ -574,6 +575,9 @@ def _fill_single_quantity_unit_price(item: MutableMapping[str, Any]) -> None:
         return
 
     unit_price = item.get("unit_price")
+    unit_price_discount = item.get("unit_price_discount")
+    if unit_price_discount is not None and _field_decimal(unit_price_discount) is not None:
+        unit_price = _field_decimal(unit_price_discount)
     if not _needs_single_quantity_unit_price_fallback(unit_price, line_total_amount):
         return
 
