@@ -30,6 +30,9 @@ Current installment charges are posted transactions. Future installment schedule
 informational original-purchase summaries are not additional posted transactions.
 Classify such rows as future_installment or informational. Do not count them twice.
 Repeated legitimate transactions on different source rows must be preserved.
+Documents are in spanish;
+Do not invent or infer any values that are not explicitly printed in the PDF. 
+Do not extract any personal identifiers or account numbers or user personal information. 
 """
 
 

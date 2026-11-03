@@ -1,6 +1,7 @@
 """Read bounded selectable-text PDFs and retain independent page text."""
 
 import os
+import re
 from pathlib import Path
 
 from pypdf import PdfReader
@@ -90,6 +91,16 @@ def _check_image_text_coverage(page, reader, number):
             raise UnsupportedPDFError(f"Page {number} contains a large image without a readable text layer. Scanned transaction pages are not supported.")
 
 
+def _compact_layout_text(text):
+    """Keep source lines and column gaps without synthetic layout padding.
+
+    Small font metrics can make pypdf fill ordinary column gaps with hundreds
+    of spaces. Two spaces retain a column boundary without treating that
+    generated padding as statement content or spending the API input budget.
+    """
+    return "\n".join(re.sub(r"[^\S\r\n]{2,}", "  ", line.strip()) for line in text.splitlines()).strip()
+
+
 def read_pdf_source(pdf_path, *, max_file_bytes=None, max_pages=None, max_characters=None):
     max_file_bytes = max_file_bytes if max_file_bytes is not None else int(os.getenv("BANK_STATEMENT_MAX_FILE_BYTES", 20 * 1024 * 1024))
     max_pages = max_pages if max_pages is not None else int(os.getenv("BANK_STATEMENT_MAX_PAGES", 50))
@@ -110,12 +121,15 @@ def read_pdf_source(pdf_path, *, max_file_bytes=None, max_pages=None, max_charac
         characters = 0
         for number, page in enumerate(reader.pages, 1):
             _check_image_text_coverage(page, reader, number)
-            text = (page.extract_text(extraction_mode="layout", layout_mode_space_vertically=False) or "").strip()
+            text = _compact_layout_text(page.extract_text(extraction_mode="layout", layout_mode_space_vertically=False) or "")
             if not text:
                 raise UnsupportedPDFError(f"Page {number} has no readable text. Upload a selectable-text PDF without blank or scanned pages.")
             characters += len(text)
             if characters > max_characters:
-                raise UnsupportedPDFError("The PDF exceeds the extracted-text limit; no text was truncated.")
+                raise UnsupportedPDFError(
+                    f"The PDF exceeds the extracted-text limit of {max_characters:,} characters "
+                    f"({characters:,} extracted); no text was truncated. Use a shorter statement or increase the configured limit."
+                )
             pages.append(SourcePage(number, text))
         return SourceDocument(tuple(pages))
     except UnsupportedPDFError:
