@@ -89,26 +89,41 @@ class Item(BaseModel):
     name: TextExtractionField = Field(description="Raw name of the item exactly as printed on the receipt")
     unit_price: Optional[AmountExtractionField] = Field(
         default=None,
-        description="Single-item price from PRECIO, PRICE, P.U., or UNIT PRICE. Return null when no unit price is visible.",
-    )
+        description="Effective price per single unit or per kg paid. If both 'PRECIO REGULAR' and 'PRECIO PROMOCION' (or 'PRECIO OFERTA') are shown, use the promotional price.",    )
     line_total: AmountExtractionField = Field(
-        description="Line total for this item row from TOTAL or IMPORTE. This is quantity multiplied by unit price.",
+        description="Line net total for this item row from TOTAL or IMPORTE.",
+    )
+    gross_total: Optional[AmountExtractionField] = Field(
+        default=None,
+        description="Item total BEFORE any inline discount printed immediately under this item.",
     )
     quantity: QuantityExtractionField = Field(description="Quantity from CANT or CANTIDAD. Preserve decimal weights exactly. Use 1 only when quantity is not visible.")
     category: CategoryExtractionField = Field(description="Best category key for the item")
-    unit_price_discount: Optional[AmountExtractionField] = Field(
+    line_discount: Optional[AmountExtractionField] = Field(
         default=None,
-        description="Discounted price from PRECIO DESCUENTO, UNIT PRICE DISCOUNT, or PRECIO PROMOCIONAL. Return null when no discount price is visible.",
+        description="Discounted price from PRECIO DESCUENTO, UNIT PRICE DISCOUNT, or PRECIO PROMOCIONAL or DESCUENTO on the same line. You will find it with a minus sign at the beginning or end of the price. Return null when no discount price is visible.",
     )
-
+class DiscountLine(BaseModel):
+    description: TextExtractionField = Field(
+        description="Raw label of the discount or coupon line printed in the bottom summary section"
+    )
+    amount: AmountExtractionField = Field(
+        description="Discount amount as a positive number (e.g., 600.00 for '-600.00')"
+    )
 class Ticket(BaseModel):
     items: List[Item] = Field(description="List of items found in the ticket")
     subtotal: Optional[AmountExtractionField] = Field(default=None, description="Subtotal amount of the ticket")
     discount: Optional[AmountExtractionField] = Field(default=None, description="Discount amount of the ticket")
     store_name: Optional[TextExtractionField] = Field(default=None, description="Name of the store where the ticket was issued")
+    tax: Optional[AmountExtractionField] = Field(
+        default=None, description="Separate taxes (IVA, IEPS) not included in item prices."
+    )
+    ticket_discounts: List[DiscountLine] = Field(
+        default_factory=list,
+        description="Discounts, coupons, or 'AHORRO' lines printed at the BOTTOM totals/summary section of the receipt (do NOT include inline discounts already captured in Item.line_discount).",
+    )
     total: Optional[AmountExtractionField] = Field(default=None, description="Total amount of the ticket")
-
-
+    
 class ModelRefusalError(ValueError):
     pass
 
