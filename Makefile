@@ -44,7 +44,7 @@ collectstatic:
 	python manage.py collectstatic --noinput
 
 run_bot:
-	python -m watchfiles "python telegram_bot/main.py"
+	python -m watchfiles --filter python --ignore-paths media,uploads "python telegram_bot/main.py"
 
 celery:
-	watchfiles ".venv/bin/celery -A finance_tracker worker --loglevel=info --pool=solo"
+	watchfiles --filter python --ignore-paths media,uploads ".venv/bin/celery -A finance_tracker worker --loglevel=info --pool=solo"

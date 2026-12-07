@@ -198,8 +198,8 @@ def extract_ticket_from_messages(
     for attempt in range(1, max_attempts + 1):
         try:
             response = client.chat.completions.parse(
-                model="gpt-4o-mini",
-                temperature=0.0,
+                model="gpt-6-luna",
+                temperature=1.0,
                 seed=0,
                 messages=request_messages,
                 response_format=Ticket,
@@ -301,7 +301,7 @@ def extract_receipt_text(image_path:str)->Ticket:
 
         if getattr(parsed_ticket, "store_name", None) and parsed_ticket.store_name.value:
             parsed_ticket.store_name.value = normalize_store_name(parsed_ticket.store_name.value)
-
+        print(f"Extracted {parsed_ticket} items from receipt")
         logger.info(f"GPT extraction successful")
         return parsed_ticket
     except (ValidationError, json.JSONDecodeError) as e:
@@ -340,8 +340,8 @@ def categorize_item(item:str)->str:
     })
 
     response = client.chat.completions.create(
-        model="gpt-4o-mini",
-        temperature=0.0,
+        model="gpt-6-luna",
+        temperature=1.0,
         seed=0.0,
         messages=[
         {
