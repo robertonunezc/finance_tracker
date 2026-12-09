@@ -15,6 +15,7 @@ from receipt.models import Category, Receipt, ReceiptExtractionReview, ReceiptIt
 
 CONFIDENCE_THRESHOLD = 0.80
 ITEM_TOTAL_TOLERANCE = Decimal("1.00")
+ITEM_LINE_MATH_TOLERANCE = Decimal("0.05")
 OPTIONAL_CONFIDENCE_PATHS = {"subtotal", "discount"}
 logger = logging.getLogger(__name__)
 
@@ -76,6 +77,7 @@ def validate_receipt_extraction(payload: Mapping[str, Any]) -> ValidationResult:
         _validate_required_item_fields(index, item, issues)
         _validate_source_amount(f"items[{index}].line_total", item.get("line_total"), issues)
         _validate_item_unit_price(index, item, issues)
+        _validate_item_line_total_math(index, item, issues)
 
     _validate_item_sum(payload, issues)
 
@@ -107,6 +109,7 @@ def build_extraction_payload(
             "items": [
                 {
                     "name": _coerce_field(getattr(item, "name", None)),
+                    "is_discount": bool(getattr(item, "is_discount", False)),
                     "unit_price": _coerce_field(getattr(item, "unit_price", None)),
                     "line_total": _coerce_field(_object_item_line_total(item)),
                     "quantity": _coerce_field(getattr(item, "quantity", 1)),
@@ -465,6 +468,55 @@ def _source_text_looks_like_line_total(source_text: str) -> bool:
         re.search(r"\b(precio|price|unit price|p\.?\s*u\.?)\b", lower_source)
     )
     return has_line_total_label and not has_unit_price_label
+
+
+def _validate_item_line_total_math(
+    index: int,
+    item: Mapping[str, Any],
+    issues: list[dict[str, Any]],
+) -> None:
+    if _item_is_discount(item):
+        return
+
+    unit_price_amount = _field_decimal(item.get("unit_price"))
+    if unit_price_amount is None:
+        return
+
+    quantity = _field_positive_quantity(item.get("quantity"))
+    line_total_amount = _field_decimal(item.get("line_total"))
+    if quantity is None or line_total_amount is None or line_total_amount <= Decimal("0.00"):
+        return
+
+    expected_line_total = (quantity * unit_price_amount).quantize(Decimal("0.01"))
+    difference = abs(expected_line_total - line_total_amount)
+    if difference <= ITEM_LINE_MATH_TOLERANCE:
+        return
+
+    issue = _issue(
+        path=f"items[{index}].line_total",
+        code="item_line_total_mismatch",
+        message="Item line total differs from quantity multiplied by unit price.",
+        extracted_value=str(line_total_amount),
+        source_text=_field_source(item.get("line_total")),
+    )
+    issue["details"] = {
+        "quantity": str(quantity),
+        "unit_price": str(unit_price_amount),
+        "expected_line_total": str(expected_line_total),
+        "line_total": str(line_total_amount),
+        "difference": str(difference.quantize(Decimal("0.01"))),
+        "tolerance": str(ITEM_LINE_MATH_TOLERANCE),
+    }
+    issues.append(issue)
+
+
+def _item_is_discount(item: Mapping[str, Any]) -> bool:
+    value = _field_raw_value(item.get("is_discount"))
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
 
 
 def _validate_item_sum(payload: Mapping[str, Any], issues: list[dict[str, Any]]) -> None:
@@ -877,6 +929,7 @@ def _corrected_item(
         line_total_value = form_data.get(f"item_{index}_price")
     return {
         "name": _corrected_field(form_data.get(f"item_{index}_name"), raw_item.get("name")),
+        "is_discount": _item_is_discount(raw_item),
         "unit_price": _corrected_field(form_data.get(f"item_{index}_unit_price"), raw_item.get("unit_price")),
         "line_total": _corrected_field(line_total_value, raw_line_total),
         "quantity": _corrected_field(form_data.get(f"item_{index}_quantity") or "1", raw_item.get("quantity")),

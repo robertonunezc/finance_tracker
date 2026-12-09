@@ -732,6 +732,8 @@ class ReceiptExtractionValidationTests(TestCase):
             "source_text": "DISCOUNT 10.00",
             "confidence": 0.93,
         }
+        payload["items"][0]["unit_price"]["value"] = "210.00"
+        payload["items"][0]["unit_price"]["source_text"] = "ITEM 210.00"
         payload["items"][0]["line_total"]["value"] = "210.00"
         payload["items"][0]["line_total"]["source_text"] = "ITEM 210.00"
 
@@ -751,6 +753,8 @@ class ReceiptExtractionValidationTests(TestCase):
             "source_text": "DISCOUNT 37.37",
             "confidence": 0.93,
         }
+        payload["items"][0]["unit_price"]["value"] = "808.29"
+        payload["items"][0]["unit_price"]["source_text"] = "ITEM 808.29"
         payload["items"][0]["line_total"]["value"] = "808.29"
         payload["items"][0]["line_total"]["source_text"] = "ITEM 808.29"
 
@@ -770,6 +774,8 @@ class ReceiptExtractionValidationTests(TestCase):
             "source_text": "DISCOUNT 10.00",
             "confidence": 0.93,
         }
+        payload["items"][0]["unit_price"]["value"] = "220.00"
+        payload["items"][0]["unit_price"]["source_text"] = "ITEM 220.00"
         payload["items"][0]["line_total"]["value"] = "220.00"
         payload["items"][0]["line_total"]["source_text"] = "ITEM 220.00"
 
@@ -829,11 +835,129 @@ class ReceiptExtractionValidationTests(TestCase):
         from receipt.extraction_review import validate_receipt_extraction
 
         payload = self.valid_payload()
+        payload["total"]["value"] = "150.00"
+        payload["total"]["source_text"] = "TOTAL 150.00"
         payload["items"][0]["quantity"]["value"] = "1.5"
+        payload["items"][0]["unit_price"]["value"] = "100.00"
+        payload["items"][0]["unit_price"]["source_text"] = "PRECIO 100.00"
+        payload["items"][0]["line_total"]["value"] = "150.00"
+        payload["items"][0]["line_total"]["source_text"] = "TOTAL 150.00"
 
         result = validate_receipt_extraction(payload)
 
         self.assertFalse(result.requires_review)
+
+    def test_item_line_total_matches_quantity_times_unit_price_within_tolerance(self):
+        from receipt.extraction_review import validate_receipt_extraction
+
+        payload = self.valid_payload()
+        payload["total"]["value"] = "21.69"
+        payload["total"]["source_text"] = "TOTAL 21.69"
+        payload["items"][0]["quantity"]["value"] = "0.545"
+        payload["items"][0]["quantity"]["source_text"] = "0.545"
+        payload["items"][0]["unit_price"]["value"] = "39.80"
+        payload["items"][0]["unit_price"]["source_text"] = "PRECIO 39.80"
+        payload["items"][0]["line_total"]["value"] = "21.69"
+        payload["items"][0]["line_total"]["source_text"] = "TOTAL 21.69"
+
+        result = validate_receipt_extraction(payload)
+
+        self.assertFalse(result.requires_review)
+        self.assertEqual(result.issues, [])
+
+    def test_item_line_total_mismatch_requires_review(self):
+        from receipt.extraction_review import validate_receipt_extraction
+
+        payload = self.valid_payload()
+        payload["total"]["value"] = "32.50"
+        payload["total"]["source_text"] = "TOTAL 32.50"
+        payload["items"][0]["quantity"]["value"] = "2"
+        payload["items"][0]["quantity"]["source_text"] = "CANT 2"
+        payload["items"][0]["unit_price"]["value"] = "32.50"
+        payload["items"][0]["unit_price"]["source_text"] = "PRECIO NORMAL 32.50"
+        payload["items"][0]["line_total"]["value"] = "32.50"
+        payload["items"][0]["line_total"]["source_text"] = "TOTAL 32.50"
+
+        result = validate_receipt_extraction(payload)
+
+        self.assertTrue(result.requires_review)
+        mismatch_issues = [
+            issue for issue in result.issues if issue["code"] == "item_line_total_mismatch"
+        ]
+        self.assertEqual(len(mismatch_issues), 1)
+        self.assertEqual(mismatch_issues[0]["path"], "items[0].line_total")
+        self.assertEqual(
+            mismatch_issues[0]["details"],
+            {
+                "quantity": "2.000",
+                "unit_price": "32.50",
+                "expected_line_total": "65.00",
+                "line_total": "32.50",
+                "difference": "32.50",
+                "tolerance": "0.05",
+            },
+        )
+
+    def test_item_line_total_math_check_skipped_when_unit_price_is_none(self):
+        from receipt.extraction_review import validate_receipt_extraction
+
+        payload = self.valid_payload()
+        payload["total"]["value"] = "410.02"
+        payload["total"]["source_text"] = "TOTAL 410.02"
+        payload["items"][0]["quantity"]["value"] = "2.969"
+        payload["items"][0]["quantity"]["source_text"] = "2.969"
+        payload["items"][0]["unit_price"] = None
+        payload["items"][0]["line_total"]["value"] = "410.02"
+        payload["items"][0]["line_total"]["source_text"] = "410.02"
+
+        result = validate_receipt_extraction(payload)
+
+        mismatch_issues = [
+            issue for issue in result.issues if issue["code"] == "item_line_total_mismatch"
+        ]
+        self.assertEqual(mismatch_issues, [])
+
+    def test_item_line_total_math_check_skipped_for_discount_rows(self):
+        from receipt.extraction_review import validate_receipt_extraction
+
+        payload = self.valid_payload()
+        payload["items"].append(
+            {
+                "name": {
+                    "value": "MASON GLASSIA 1 PZA",
+                    "source_text": "-1 597 MASON GLASSIA 1 PZA -32.00",
+                    "confidence": 0.95,
+                },
+                "is_discount": True,
+                "unit_price": {
+                    "value": "32.00",
+                    "source_text": "32.00",
+                    "confidence": 0.95,
+                },
+                "line_total": {
+                    "value": "10.00",
+                    "source_text": "10.00",
+                    "confidence": 0.95,
+                },
+                "quantity": {
+                    "value": 1,
+                    "source_text": "1",
+                    "confidence": 0.95,
+                },
+                "category": {
+                    "value": "other",
+                    "source_text": "MASON GLASSIA 1 PZA",
+                    "confidence": 0.95,
+                },
+            }
+        )
+
+        result = validate_receipt_extraction(payload)
+
+        mismatch_issues = [
+            issue for issue in result.issues if issue["code"] == "item_line_total_mismatch"
+        ]
+        self.assertEqual(mismatch_issues, [])
 
     def test_non_positive_quantity_requires_review(self):
         from receipt.extraction_review import validate_receipt_extraction
@@ -1225,8 +1349,9 @@ class ReceiptReviewCorrectionTests(TestCase):
         from receipt.extraction_review import approve_review
 
         receipt = self.create_review_receipt()
-        data = self.post_data()
+        data = self.post_data(total="150.00", price="150.00")
         data["item_0_quantity"] = "1.5"
+        data["item_0_unit_price"] = "100.00"
 
         result = approve_review(str(receipt.receipt_id), data, user="admin")
 
@@ -1420,6 +1545,8 @@ class ReceiptReviewViewTests(TestCase):
             "source_text": "DISCOUNT 10.00",
             "confidence": 0.93,
         }
+        payload["items"][0]["unit_price"]["value"] = "220.00"
+        payload["items"][0]["unit_price"]["source_text"] = "ITEM 220.00"
         payload["items"][0]["line_total"]["value"] = "220.00"
         payload["items"][0]["line_total"]["source_text"] = "ITEM 220.00"
         apply_extraction_result(str(receipt.receipt_id), payload, items=None)
@@ -1433,6 +1560,35 @@ class ReceiptReviewViewTests(TestCase):
         self.assertContains(response, "$10.00", count=2)
         self.assertContains(response, "Adjusted item total")
         self.assertContains(response, "$210.00", count=1)
+
+    def test_detail_renders_item_line_total_mismatch_details(self):
+        from receipt.extraction_review import apply_extraction_result
+
+        receipt = Receipt.objects.create(
+            user_id="line-math-mismatch-review-user",
+            purchase_date=timezone.now(),
+            total_amount=Decimal("0.00"),
+            image_url="receipt.jpg",
+            status="processing",
+        )
+        payload = ReceiptExtractionValidationTests().valid_payload()
+        payload["total"]["value"] = "32.50"
+        payload["total"]["source_text"] = "TOTAL 32.50"
+        payload["items"][0]["quantity"]["value"] = "2"
+        payload["items"][0]["quantity"]["source_text"] = "CANT 2"
+        payload["items"][0]["unit_price"]["value"] = "32.50"
+        payload["items"][0]["unit_price"]["source_text"] = "PRECIO NORMAL 32.50"
+        payload["items"][0]["line_total"]["value"] = "32.50"
+        payload["items"][0]["line_total"]["source_text"] = "TOTAL 32.50"
+        apply_extraction_result(str(receipt.receipt_id), payload, items=None)
+        self.client.force_login(self.create_staff_user())
+
+        response = self.client.get(reverse("receipt-review:detail", args=[receipt.receipt_id]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'data-issue-details="blocking:item_line_total_mismatch"')
+        self.assertContains(response, "Expected line total")
+        self.assertContains(response, "$65.00")
 
     def test_detail_preserves_missing_numeric_extraction_values_as_blank(self):
         from receipt.extraction_review import apply_extraction_result
