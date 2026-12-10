@@ -1,9 +1,10 @@
 import base64
+from dataclasses import dataclass
 import json
 import logging
 import os
 import re
-from typing import Any, List, Optional
+from typing import Any, List, Literal, Optional, Sequence
 
 from dotenv import load_dotenv
 from openai import OpenAI
@@ -11,149 +12,64 @@ from pydantic import BaseModel, Field, ValidationError
 
 from receipt import services as receipt_services
 from receipt.models import Category, ReceiptItem
-
+from extract_info.data_models import *
+from extract_info.prompts import *
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-EXTRACTION_VALIDATION_MAX_ATTEMPTS = 3
-REPAIR_ERROR_LIMIT = 8
-CATEGORY_OPTIONS_PROMPT = "\n".join(
-    f"- {value}: {label}" for value, label in Category.choices
-)
-EXTRACTION_PROMPT=f"""
-Extract all readable text from this grocery receipt and structure it as Ticket object.
-The tickets are from Mexico so are in Spanish.
-First identify the product table header and its columns before extracting rows.
-Common item columns:
-- CANT, CANTIDAD, CANT. -> quantity. This may be a decimal weight such as 0.545, 2.065, or 3.865.
-- DESCRIPCION, ARTICULO, PRODUCTO -> raw item name
-- PRECIO, PRICE, P.U., UNIT PRICE -> unit_price
-- TOTAL, IMPORTE -> line_total
-- The item name and receipt context -> category
-For each row in the product table, extract values top-to-bottom in the order they appear by matching the row values to the detected column positions.
-The quantity data can be in a column with names like: CANT, CANTIDAD. If a quantity value is visible in the row, use the exact numeric value, including decimals below 1. Never round, truncate, or coerce quantity to an integer. Only return 1 when no quantity is readable for that specific row.
-Always extract the raw item name, do not hallucinate or correct it; use exactly what appears on the receipt.
-For the store name, prefer the canonical commercial name that appears on the receipt. If the receipt includes legal suffixes such as SA DE CV, S.A. DE C.V., S.A. DE C.V, SOCIEDAD ANONIMA, or similar, normalize them away in the final store_name value.
-For regular product rows, line_total is always the exact positive amount printed in the TOTAL or IMPORTE column for that row. Never subtract a separate discount line from a product's line_total.
-If TOTAL/IMPORTE is not present but unit price and quantity are visible, calculate line_total as quantity multiplied by unit_price and use the full row as source_text with lower confidence.
-unit_price means the single-item price from PRECIO, PRICE, P.U., or UNIT PRICE. If both 'PRECIO REGULAR' and 'PRECIO PROMOCION' (or 'PRECIO OFERTA') are shown, use the promotional price. If no unit price column is present, return null for unit_price.
-Examples of regular product rows:
-- "0.545 AGUACATE KG ... PRECIO 39.80 TOTAL 21.69" -> is_discount false, quantity 0.545, unit_price 39.80, line_total 21.69.
-- "2 CORAZON LECHUGA ... PRECIO 15.80 TOTAL 31.60" -> is_discount false, quantity 2, unit_price 15.80, line_total 31.60.
-
-How to handle discounts (there are 3 common receipt layouts):
-1. Inline discount directly underneath a product row (often with a trailing or leading minus sign):
-   Extract it as a row in items right where it appears, with is_discount=true and a NEGATIVE line_total.
-   Example: "4x2 - En Cereales  118.00-" -> name "4x2 - En Cereales", is_discount true, quantity 1, line_total -118.00.
-2. Negative discount rows grouped at the end of the product list:
-   Extract each negative product/discount row in items with is_discount=true and a NEGATIVE line_total.
-   Example: "-1 597 MASON GLASSIA 1 PZA  -32.00" -> name "MASON GLASSIA 1 PZA", is_discount true, quantity 1, line_total -32.00.
-   IMPORTANT: Do NOT also extract explanatory promo subtitles that only repeat or sum the negative rows immediately above them (e.g., "Compra 2/Gratis 1 @ -32.00" or "Compra 3/Gratis 1 @ -34.87").
-3. Bottom summary/payment-breakdown discount lines (e.g., "DESCUENTO  644.45" or "DESCUENTO $ 179.00"):
-   Extract these in summary_discounts with amount as a POSITIVE number (e.g., 644.45).
-   Do NOT put informational total-savings messages like "USTED AHORRO" (that are not subtracted from the subtotal/items to reach total) into summary_discounts.
-
-For item category, choose exactly one category key from this list. Return the key, not the Spanish label and not a translated word:
-{CATEGORY_OPTIONS_PROMPT}
-Use "other" for discount rows or when no specific category fits. For category source_text, use the raw item name or visible row text that supports the category decision.
-Examples:
-- "TIENDAS CHEDRAUI SA DE CV" -> "chedraui"
-- "Soriana S.A. de C.V." -> "soriana"
-- "Walmart de México S.A. de C.V." -> "walmart"
-If the store name is unclear, return null.
-Extract subtotal, summary_discounts, tax, store_name, and total from the bottom summary section when present. If a field is not visible on the receipt, return null (or an empty list for summary_discounts).
-If the printed TOTAL line is clipped or cut off at the margin, verify it against the payment line right below it (e.g., CREDITO BANAMEX, TARJETA, EFECTIVO).
-For every receipt-level field and every item field, return an object with:
-- value: the normalized extracted value
-- source_text: the exact visible text snippet used as evidence
-- confidence: a number from 0 to 1 indicating how confident you are
-Use lower confidence when the receipt image is blurry, the amount is ambiguous, the source text does not clearly support the value, or you are guessing.
-Return ONLY valid JSON, no markdown formatting.
-"""
-
-class TextExtractionField(BaseModel):
-    value: Optional[str] = Field(description="Normalized extracted text value")
-    source_text: str = Field(default="", description="Exact source text used as evidence")
-    confidence: float = Field(ge=0, le=1, description="Confidence score from 0 to 1")
 
 
-class AmountExtractionField(BaseModel):
-    value: Optional[float] = Field(description="Normalized numeric amount")
-    source_text: str = Field(default="", description="Exact source text used as evidence")
-    confidence: float = Field(ge=0, le=1, description="Confidence score from 0 to 1")
-
-
-class CategoryExtractionField(BaseModel):
-    value: Category = Field(description="Exact category key from the allowed receipt item categories")
-    source_text: str = Field(default="", description="Exact source text used as category evidence")
-    confidence: float = Field(ge=0, le=1, description="Confidence score from 0 to 1")
-
-
-class QuantityExtractionField(BaseModel):
-    value: Optional[float] = Field(description="Exact positive quantity from CANT or CANTIDAD, including decimal weights")
-    source_text: str = Field(default="", description="Exact source text used as quantity evidence")
-    confidence: float = Field(ge=0, le=1, description="Confidence score from 0 to 1")
-
-
-class Item(BaseModel):
-    name: TextExtractionField = Field(
-        description="Raw name of the product or inline discount row exactly as printed on the receipt"
-    )
-    is_discount: bool = Field(
-        default=False,
-        description="True if this row is a discount/promo deduction printed inside the product list (with a leading or trailing minus sign, e.g. '118.00-' or '-32.00'); False for regular purchased products.",
-    )
-    unit_price: Optional[AmountExtractionField] = Field(
-        default=None,
-        description="Effective price per single unit or per kg paid. If both 'PRECIO REGULAR' and 'PRECIO PROMOCION' (or 'PRECIO OFERTA') are shown, use the promotional price.",
-    )
-    line_total: AmountExtractionField = Field(
-        description="Exact amount printed in TOTAL or IMPORTE for this row. Positive for regular products (do NOT subtract separate discount lines); negative for discount rows (is_discount=True). Do not force 2 decimal places; preserve the exact printed value.",
-    )
-    quantity: QuantityExtractionField = Field(
-        description="Positive quantity from CANT or CANTIDAD. Preserve decimal weights exactly. Use 1 when quantity is not visible or for discount rows."
-    )
-    category: CategoryExtractionField = Field(
-        description="Best category key for the item (use 'other' for discount rows)."
-    )
-
-
-class DiscountLine(BaseModel):
-    description: TextExtractionField = Field(
-        description="Raw label of the discount or coupon line printed in the bottom totals/summary section"
-    )
-    amount: AmountExtractionField = Field(
-        description="Discount amount as a positive number (e.g., 644.45 for 'DESCUENTO 644.45' or '-644.45')"
-    )
-
-
-class Ticket(BaseModel):
-    items: List[Item] = Field(
-        description="Sequential top-to-bottom rows from the receipt product table, including regular products (is_discount=False, positive line_total) and in-table discount rows (is_discount=True, negative line_total). Exclude duplicate promo explanation subtitles."
-    )
-    subtotal: Optional[AmountExtractionField] = Field(
-        default=None,
-        description="Subtotal amount printed in the bottom summary section, if present.",
-    )
-    store_name: Optional[TextExtractionField] = Field(
-        default=None,
-        description="Canonical commercial name of the store where the ticket was issued.",
-    )
-    tax: Optional[AmountExtractionField] = Field(
-        default=None,
-        description="Tax line (IVA, IEPS) if printed in the summary section (informational only in Mexico).",
-    )
-    summary_discounts: List[DiscountLine] = Field(
-        default_factory=list,
-        description="Discount or coupon lines printed in the BOTTOM totals/payment summary section (e.g., 'DESCUENTO 644.45', 'DESCUENTO $ 179.00'). Exclude informational 'USTED AHORRO' total-savings messages.",
-    )
-    total: Optional[AmountExtractionField] = Field(
-        default=None,
-        description="Final total amount paid (e.g., TOTAL, TOTAL M.N., Total despues de Ahorro). If the TOTAL line is clipped at the margin, verify against the payment line (e.g., CREDITO BANAMEX).",
-    )
-    
 class ModelRefusalError(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class ExtractionModelTier:
+    model: str
+    max_attempts: int = 1
+
+
+@dataclass(frozen=True)
+class ExtractionFallbackConfig:
+    """Separately configured escalation and failure-fallback policy."""
+
+    on_exhausted: Literal["raise", "return_unvalidated"] = "raise"
+    escalate_on_low_confidence: bool = False
+    min_confidence: float = 0.80
+    escalate_on_empty_items: bool = True
+
+
+DEFAULT_EXTRACTION_TIERS: tuple[ExtractionModelTier, ...] = (
+    ExtractionModelTier(model="gpt-4o-mini", max_attempts=1),
+    ExtractionModelTier(model="gpt-5.2", max_attempts=2),
+    ExtractionModelTier(model="gpt-6-luna", max_attempts=2),
+)
+
+DEFAULT_EXTRACTION_FALLBACK = ExtractionFallbackConfig()
+
+
+def parse_extraction_tiers(specs: Sequence[str]) -> tuple[ExtractionModelTier, ...]:
+    """Parse tier specs like ['gpt-4o-mini:1', 'gpt-5.2:2', 'gpt-6-luna:2']."""
+    tiers: list[ExtractionModelTier] = []
+    for raw in specs:
+        token = raw.strip()
+        if not token:
+            continue
+        if ":" in token:
+            model_name, attempts_str = token.rsplit(":", 1)
+            attempts = int(attempts_str)
+        else:
+            model_name = token
+            attempts = 1
+        model_name = model_name.strip()
+        if not model_name:
+            raise ValueError(f"Invalid extraction tier spec: {raw!r}")
+        if attempts < 1:
+            raise ValueError(f"Tier max_attempts must be >= 1, got {attempts} in {raw!r}")
+        tiers.append(ExtractionModelTier(model=model_name, max_attempts=attempts))
+    if not tiers:
+        raise ValueError("At least one extraction model tier is required")
+    return tuple(tiers)
 
 
 client = OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
@@ -219,36 +135,207 @@ def encode_image_to_base64(image_path):
         return base64.b64encode(f.read()).decode("utf-8")
 
 
+def _min_ticket_confidence(ticket: Ticket) -> float | None:
+    confidences: list[float] = []
+    for field_name in ("store_name", "subtotal", "tax", "total"):
+        field = getattr(ticket, field_name, None)
+        if field is not None and getattr(field, "confidence", None) is not None:
+            confidences.append(float(field.confidence))
+    for discount in getattr(ticket, "summary_discounts", None) or []:
+        for attr in ("description", "amount"):
+            field = getattr(discount, attr, None)
+            if field is not None and getattr(field, "confidence", None) is not None:
+                confidences.append(float(field.confidence))
+    for item in getattr(ticket, "items", None) or []:
+        for attr in ("name", "unit_price", "line_total", "quantity", "category"):
+            field = getattr(item, attr, None)
+            if field is not None and getattr(field, "confidence", None) is not None:
+                confidences.append(float(field.confidence))
+    return min(confidences) if confidences else None
+
+
+def _try_build_unvalidated_ticket(exc: ValidationError | json.JSONDecodeError) -> Ticket | None:
+    """Recover a best-effort Ticket when only the math model_validator failed."""
+    if not isinstance(exc, ValidationError):
+        return None
+    errors = exc.errors()
+    if not errors or not all(err.get("type") == "value_error" for err in errors):
+        return None
+    raw_input = errors[0].get("input")
+    if isinstance(raw_input, Ticket):
+        return raw_input
+    if not isinstance(raw_input, dict):
+        return None
+    try:
+        return Ticket.model_validate(raw_input, context={"skip_math_validation": True})
+    except ValidationError:
+        return None
+
+
+def _attach_extraction_metadata(
+    ticket: Ticket,
+    *,
+    resolved_model: str,
+    resolved_tier: int,
+    attempts: int,
+    escalations: list[dict[str, Any]],
+    used_fallback: bool,
+) -> Ticket:
+    if hasattr(ticket, "_extraction_metadata"):
+        ticket._extraction_metadata = {
+            "resolved_model": resolved_model,
+            "resolved_tier": resolved_tier,
+            "attempts": attempts,
+            "escalated": resolved_tier > 1,
+            "escalations": list(escalations),
+            "used_fallback": used_fallback,
+        }
+    return ticket
+
+
 def extract_ticket_from_messages(
     messages: list[dict[str, Any]],
     *,
     max_attempts: int = EXTRACTION_VALIDATION_MAX_ATTEMPTS,
+    model: str | None = None,
+    tiers: Sequence[ExtractionModelTier] | None = None,
+    fallback: ExtractionFallbackConfig | None = None,
 ) -> Ticket:
+    if tiers is not None:
+        resolved_tiers = tuple(tiers)
+        if not resolved_tiers:
+            raise ValueError("tiers must contain at least one ExtractionModelTier")
+    elif model is not None:
+        resolved_tiers = (ExtractionModelTier(model=model, max_attempts=max_attempts),)
+    else:
+        resolved_tiers = DEFAULT_EXTRACTION_TIERS
+
+    fallback_cfg = fallback or DEFAULT_EXTRACTION_FALLBACK
     request_messages = messages
-    for attempt in range(1, max_attempts + 1):
-        try:
-            response = client.chat.completions.parse(
-                model="gpt-6-luna",
-                seed=0,
-                messages=request_messages,
-                response_format=Ticket,
-            )
-            return _parsed_ticket_from_response(response)
-        except (ValidationError, json.JSONDecodeError) as exc:
-            if attempt >= max_attempts:
-                logger.error(
-                    "Ticket extraction validation failed after %s attempts: %s",
-                    max_attempts,
-                    exc,
+    total_attempts = 0
+    escalations: list[dict[str, Any]] = []
+    last_exc: ValidationError | json.JSONDecodeError | None = None
+    last_unvalidated_candidate: Ticket | None = None
+
+    for tier_idx, tier in enumerate(resolved_tiers, start=1):
+        has_next_tier = tier_idx < len(resolved_tiers)
+        for attempt in range(1, tier.max_attempts + 1):
+            total_attempts += 1
+            try:
+                response = client.chat.completions.parse(
+                    model=tier.model,
+                    seed=0,
+                    messages=request_messages,
+                    response_format=Ticket,
                 )
-                raise
-            logger.warning(
-                "Ticket extraction validation failed on attempt %s/%s; retrying with repair instruction: %s",
-                attempt,
-                max_attempts,
-                exc,
+                ticket = _parsed_ticket_from_response(response)
+            except (ValidationError, json.JSONDecodeError) as exc:
+                last_exc = exc
+                candidate = _try_build_unvalidated_ticket(exc)
+                if candidate is not None:
+                    last_unvalidated_candidate = candidate
+                request_messages = _messages_with_repair_instruction(messages, exc)
+
+                if attempt < tier.max_attempts:
+                    logger.warning(
+                        "Ticket extraction validation failed on model=%s attempt %s/%s; "
+                        "retrying with repair instruction: %s",
+                        tier.model,
+                        attempt,
+                        tier.max_attempts,
+                        exc,
+                    )
+                elif has_next_tier:
+                    next_model = resolved_tiers[tier_idx].model
+                    logger.warning(
+                        "Ticket extraction validation failed on model=%s after %s attempt(s); "
+                        "escalating to %s: %s",
+                        tier.model,
+                        tier.max_attempts,
+                        next_model,
+                        exc,
+                    )
+                    escalations.append(
+                        {
+                            "model": tier.model,
+                            "attempts": tier.max_attempts,
+                            "reason": "validation_error",
+                        }
+                    )
+                continue
+
+            if has_next_tier and fallback_cfg.escalate_on_empty_items and not getattr(ticket, "items", None):
+                next_model = resolved_tiers[tier_idx].model
+                logger.warning(
+                    "Ticket extraction returned 0 items on model=%s; escalating to %s",
+                    tier.model,
+                    next_model,
+                )
+                last_unvalidated_candidate = ticket
+                escalations.append(
+                    {
+                        "model": tier.model,
+                        "attempts": attempt,
+                        "reason": "empty_items",
+                    }
+                )
+                request_messages = messages
+                break
+
+            if has_next_tier and fallback_cfg.escalate_on_low_confidence:
+                min_conf = _min_ticket_confidence(ticket)
+                if min_conf is not None and min_conf < fallback_cfg.min_confidence:
+                    next_model = resolved_tiers[tier_idx].model
+                    logger.warning(
+                        "Ticket extraction low confidence (%.2f < %.2f) on model=%s; escalating to %s",
+                        min_conf,
+                        fallback_cfg.min_confidence,
+                        tier.model,
+                        next_model,
+                    )
+                    last_unvalidated_candidate = ticket
+                    escalations.append(
+                        {
+                            "model": tier.model,
+                            "attempts": attempt,
+                            "reason": f"low_confidence:{min_conf:.2f}",
+                        }
+                    )
+                    request_messages = messages
+                    break
+
+            return _attach_extraction_metadata(
+                ticket,
+                resolved_model=tier.model,
+                resolved_tier=tier_idx,
+                attempts=total_attempts,
+                escalations=escalations,
+                used_fallback=False,
             )
-            request_messages = _messages_with_repair_instruction(messages, exc)
+
+    if fallback_cfg.on_exhausted == "return_unvalidated" and last_unvalidated_candidate is not None:
+        logger.warning(
+            "All extraction tiers failed strict validation after %s total attempts; "
+            "returning unvalidated fallback ticket for manual review.",
+            total_attempts,
+        )
+        return _attach_extraction_metadata(
+            last_unvalidated_candidate,
+            resolved_model=resolved_tiers[-1].model,
+            resolved_tier=len(resolved_tiers),
+            attempts=total_attempts,
+            escalations=escalations,
+            used_fallback=True,
+        )
+
+    if last_exc is not None:
+        logger.error(
+            "Ticket extraction validation failed across all %s tier(s) (%s total attempts): %s",
+            len(resolved_tiers),
+            total_attempts,
+            last_exc,
+        )
+        raise last_exc
 
     raise RuntimeError("Ticket extraction retry loop exited unexpectedly")
 
@@ -305,7 +392,13 @@ def _format_validation_error(exc: ValidationError | json.JSONDecodeError) -> str
 
 
 # Prepare the API request
-def extract_receipt_text(image_path:str)->Ticket:
+def extract_receipt_text(
+    image_path: str,
+    *,
+    model: str | None = None,
+    tiers: Sequence[ExtractionModelTier] | None = None,
+    fallback: ExtractionFallbackConfig | None = None,
+) -> Ticket:
     base64_image = encode_image_to_base64(image_path)
     logger.info(f"Extracting text from image: {image_path}")
     try:
@@ -320,13 +413,19 @@ def extract_receipt_text(image_path:str)->Ticket:
                     {
                         "type": "image_url",
                         "image_url": {
-                            "url": f"data:image/jpeg;base64,{base64_image}"
+                            "url": f"data:image/jpeg;base64,{base64_image}",
+                            "detail": "high",
                         }
                     }
                 ]
             }
         ]
-        parsed_ticket = extract_ticket_from_messages(messages)
+        parsed_ticket = extract_ticket_from_messages(
+            messages,
+            model=model,
+            tiers=tiers,
+            fallback=fallback,
+        )
 
         if getattr(parsed_ticket, "store_name", None) and parsed_ticket.store_name.value:
             parsed_ticket.store_name.value = normalize_store_name(parsed_ticket.store_name.value)

@@ -82,6 +82,113 @@ class TicketLineTotalSchemaTests(TestCase):
         with self.assertRaises(ValidationError):
             CategoryExtractionField(value="OTROS", source_text="LECHE", confidence=0.8)
 
+    def _item(
+        self,
+        name: str,
+        *,
+        qty: float = 1.0,
+        unit_price: float | None = None,
+        line_total: float = 10.0,
+        is_discount: bool = False,
+        category: str = "groceries",
+    ) -> Item:
+        return Item(
+            name=TextExtractionField(value=name, source_text=name, confidence=0.95),
+            is_discount=is_discount,
+            unit_price=(
+                AmountExtractionField(value=unit_price, source_text=str(unit_price), confidence=0.95)
+                if unit_price is not None
+                else None
+            ),
+            line_total=AmountExtractionField(value=line_total, source_text=str(line_total), confidence=0.95),
+            quantity=QuantityExtractionField(value=qty, source_text=str(qty), confidence=0.95),
+            category=CategoryExtractionField(value=category, source_text=name, confidence=0.9),
+        )
+
+    def test_row_math_mismatch_raises_validation_error(self):
+        with self.assertRaises(ValidationError) as ctx:
+            Ticket(
+                items=[
+                    self._item("Chorizo Chata Cerd", qty=1.0, unit_price=15.50, line_total=15.60),
+                ],
+                total=AmountExtractionField(value=15.60, source_text="15.60", confidence=0.95),
+            )
+        msg = str(ctx.exception)
+        self.assertIn("Chorizo Chata Cerd", msg)
+        self.assertIn("15.50", msg)
+        self.assertIn("15.60", msg)
+
+    def test_receipt_total_mismatch_raises_validation_error_even_without_unit_price(self):
+        with self.assertRaises(ValidationError) as ctx:
+            Ticket(
+                items=[
+                    self._item("COSTCO ITEM A", qty=1.0, unit_price=None, line_total=100.10),
+                    self._item("COSTCO ITEM B", qty=1.0, unit_price=None, line_total=50.00),
+                ],
+                total=AmountExtractionField(value=150.00, source_text="TOTAL 150.00", confidence=0.95),
+            )
+        msg = str(ctx.exception)
+        self.assertIn("150.10", msg)
+        self.assertIn("150.00", msg)
+
+    def test_math_validator_handles_discounts_tax_and_none_total(self):
+        from extract_info.data_models import DiscountLine
+
+        # 1. Chedraui rollup discount: inline negative row AND matching summary_discounts (not double-subtracted)
+        chedraui = Ticket(
+            items=[
+                self._item("Cereal Cheerios", qty=4.0, unit_price=59.0, line_total=236.0),
+                self._item("4x2 - En Cereales", qty=1.0, unit_price=None, line_total=-118.0, is_discount=True, category="other"),
+            ],
+            summary_discounts=[
+                DiscountLine(
+                    description=TextExtractionField(value="DESCUENTO", source_text="DESCUENTO", confidence=0.95),
+                    amount=AmountExtractionField(value=118.0, source_text="118.00", confidence=0.95),
+                )
+            ],
+            total=AmountExtractionField(value=118.0, source_text="118.00", confidence=0.95),
+        )
+        self.assertEqual(chedraui.total.value, 118.0)
+
+        # 2. Mexican tax-inclusive receipt (Costco with inline coupon + summary discount + informational tax)
+        costco = Ticket(
+            items=[
+                self._item("ITEMS GROSS", qty=1.0, unit_price=None, line_total=2695.25),
+                self._item("COUPON INLINE", qty=1.0, unit_price=None, line_total=-518.37, is_discount=True, category="other"),
+            ],
+            tax=AmountExtractionField(value=109.01, source_text="IVA 109.01", confidence=0.95),
+            summary_discounts=[
+                DiscountLine(
+                    description=TextExtractionField(value="DESCUENTO", source_text="DESCUENTO", confidence=0.95),
+                    amount=AmountExtractionField(value=48.93, source_text="48.93", confidence=0.95),
+                )
+            ],
+            total=AmountExtractionField(value=2127.95, source_text="2127.95", confidence=0.95),
+        )
+        self.assertEqual(costco.total.value, 2127.95)
+
+        # 3. Tax-exclusive receipt (sum_items - discount + tax == total)
+        tax_excl = Ticket(
+            items=[
+                self._item("WIDGET", qty=2.0, unit_price=50.0, line_total=100.0),
+            ],
+            tax=AmountExtractionField(value=8.0, source_text="TAX 8.00", confidence=0.95),
+            total=AmountExtractionField(value=108.0, source_text="TOTAL 108.00", confidence=0.95),
+        )
+        self.assertEqual(tax_excl.total.value, 108.0)
+
+        # 4. Cropped receipt (total=None): skips receipt-level check, still enforces row-level check
+        cropped_ok = Ticket(
+            items=[self._item("Chorizo Chata Cerd", qty=1.0, unit_price=15.50, line_total=15.50)],
+            total=None,
+        )
+        self.assertIsNone(cropped_ok.total)
+        with self.assertRaises(ValidationError):
+            Ticket(
+                items=[self._item("Chorizo Chata Cerd", qty=1.0, unit_price=15.50, line_total=15.60)],
+                total=None,
+            )
+
 
 class TicketExtractionRetryTests(TestCase):
     def validation_error(self):
@@ -151,6 +258,174 @@ class TicketExtractionRetryTests(TestCase):
             "Previous response failed schema validation",
             retry_messages[-1]["content"][0]["text"],
         )
+
+    @patch("extract_info.services.client.chat.completions.parse")
+    def test_extract_ticket_retries_math_validation_error_with_exact_discrepancy(self, parse):
+        from extract_info.services import extract_ticket_from_messages
+
+        try:
+            Ticket.model_validate(
+                {
+                    "items": [
+                        {
+                            "name": {"value": "Chorizo Chata Cerd", "source_text": "Chorizo Chata Cerd", "confidence": 0.95},
+                            "unit_price": {"value": 15.50, "source_text": "15.50", "confidence": 0.95},
+                            "line_total": {"value": 15.60, "source_text": "15.60", "confidence": 0.95},
+                            "quantity": {"value": 1.0, "source_text": "1.0", "confidence": 0.95},
+                            "category": {"value": "groceries", "source_text": "Chorizo Chata Cerd", "confidence": 0.9},
+                        }
+                    ],
+                    "total": {"value": 15.50, "source_text": "15.50", "confidence": 0.95},
+                }
+            )
+            self.fail("Expected math mismatch to raise ValidationError")
+        except ValidationError as exc:
+            math_error = exc
+
+        parsed_ticket = self.ticket()
+        parse.side_effect = [math_error, self.response(parsed_ticket)]
+
+        result = extract_ticket_from_messages([{"role": "user", "content": [{"type": "text", "text": "extract"}]}])
+
+        self.assertEqual(result, parsed_ticket)
+        self.assertEqual(parse.call_count, 2)
+        retry_text = parse.call_args_list[1].kwargs["messages"][-1]["content"][0]["text"]
+        self.assertIn("Chorizo Chata Cerd", retry_text)
+        self.assertIn("15.50", retry_text)
+        self.assertIn("15.60", retry_text)
+
+    @patch("extract_info.services.client.chat.completions.parse")
+    def test_escalates_across_model_tiers_on_math_validation_failure(self, parse):
+        from extract_info.services import (
+            ExtractionModelTier,
+            extract_ticket_from_messages,
+        )
+
+        try:
+            Ticket.model_validate(
+                {
+                    "items": [
+                        {
+                            "name": {"value": "Chorizo Chata Cerd", "source_text": "Chorizo", "confidence": 0.95},
+                            "unit_price": {"value": 15.50, "source_text": "15.50", "confidence": 0.95},
+                            "line_total": {"value": 15.60, "source_text": "15.60", "confidence": 0.95},
+                            "quantity": {"value": 1.0, "source_text": "1.0", "confidence": 0.95},
+                            "category": {"value": "groceries", "source_text": "Chorizo", "confidence": 0.9},
+                        }
+                    ],
+                    "total": {"value": 15.50, "source_text": "15.50", "confidence": 0.95},
+                }
+            )
+            self.fail("Expected math mismatch to raise ValidationError")
+        except ValidationError as exc:
+            math_error = exc
+
+        parsed_ticket = self.ticket()
+        tiers = (
+            ExtractionModelTier("gpt-4o-mini", max_attempts=1),
+            ExtractionModelTier("gpt-5.2", max_attempts=1),
+            ExtractionModelTier("gpt-6-luna", max_attempts=2),
+        )
+        # Tier 1 fails -> escalates to Tier 2 -> Tier 2 fails -> escalates to Tier 3 -> succeeds
+        parse.side_effect = [math_error, math_error, self.response(parsed_ticket)]
+
+        result = extract_ticket_from_messages(
+            [{"role": "user", "content": [{"type": "text", "text": "extract"}]}],
+            tiers=tiers,
+        )
+
+        self.assertEqual(result, parsed_ticket)
+        self.assertEqual(
+            [call.kwargs["model"] for call in parse.call_args_list],
+            ["gpt-4o-mini", "gpt-5.2", "gpt-6-luna"],
+        )
+        self.assertEqual(result.extraction_metadata["resolved_model"], "gpt-6-luna")
+        self.assertEqual(result.extraction_metadata["resolved_tier"], 3)
+        self.assertEqual(result.extraction_metadata["attempts"], 3)
+        self.assertTrue(result.extraction_metadata["escalated"])
+        self.assertFalse(result.extraction_metadata["used_fallback"])
+
+    @patch("extract_info.services.client.chat.completions.parse")
+    def test_fallback_return_unvalidated_recovers_ticket_when_all_tiers_fail_math(self, parse):
+        from extract_info.services import (
+            ExtractionFallbackConfig,
+            ExtractionModelTier,
+            extract_ticket_from_messages,
+        )
+
+        try:
+            Ticket.model_validate(
+                {
+                    "items": [
+                        {
+                            "name": {"value": "Chorizo Chata Cerd", "source_text": "Chorizo", "confidence": 0.95},
+                            "unit_price": {"value": 15.50, "source_text": "15.50", "confidence": 0.95},
+                            "line_total": {"value": 15.60, "source_text": "15.60", "confidence": 0.95},
+                            "quantity": {"value": 1.0, "source_text": "1.0", "confidence": 0.95},
+                            "category": {"value": "groceries", "source_text": "Chorizo", "confidence": 0.9},
+                        }
+                    ],
+                    "total": {"value": 15.50, "source_text": "15.50", "confidence": 0.95},
+                }
+            )
+            self.fail("Expected math mismatch to raise ValidationError")
+        except ValidationError as exc:
+            math_error = exc
+
+        tiers = (
+            ExtractionModelTier("gpt-4o-mini", max_attempts=1),
+            ExtractionModelTier("gpt-6-luna", max_attempts=1),
+        )
+        parse.side_effect = [math_error, math_error]
+
+        result = extract_ticket_from_messages(
+            [{"role": "user", "content": [{"type": "text", "text": "extract"}]}],
+            tiers=tiers,
+            fallback=ExtractionFallbackConfig(on_exhausted="return_unvalidated"),
+        )
+
+        self.assertEqual(result.items[0].name.value, "Chorizo Chata Cerd")
+        self.assertEqual(result.items[0].line_total.value, 15.60)
+        self.assertTrue(result.extraction_metadata["used_fallback"])
+        self.assertEqual(result.extraction_metadata["resolved_model"], "gpt-6-luna")
+        self.assertEqual(result.extraction_metadata["attempts"], 2)
+
+    @patch("extract_info.services.client.chat.completions.parse")
+    def test_escalates_on_low_confidence_when_configured(self, parse):
+        from extract_info.services import (
+            ExtractionFallbackConfig,
+            ExtractionModelTier,
+            extract_ticket_from_messages,
+        )
+
+        low_conf_ticket = Ticket(
+            items=[
+                Item(
+                    name=TextExtractionField(value="LECHE", source_text="LECHE", confidence=0.55),
+                    unit_price=AmountExtractionField(value=42.5, source_text="$42.50", confidence=0.95),
+                    line_total=AmountExtractionField(value=42.5, source_text="$42.50", confidence=0.95),
+                    quantity=QuantityExtractionField(value=1, source_text="1", confidence=0.95),
+                    category=CategoryExtractionField(value="groceries", source_text="LECHE", confidence=0.8),
+                )
+            ],
+            total=AmountExtractionField(value=42.5, source_text="$42.50", confidence=0.95),
+        )
+        high_conf_ticket = self.ticket()
+        tiers = (
+            ExtractionModelTier("gpt-4o-mini", max_attempts=1),
+            ExtractionModelTier("gpt-6-luna", max_attempts=1),
+        )
+        parse.side_effect = [self.response(low_conf_ticket), self.response(high_conf_ticket)]
+
+        result = extract_ticket_from_messages(
+            [{"role": "user", "content": [{"type": "text", "text": "extract"}]}],
+            tiers=tiers,
+            fallback=ExtractionFallbackConfig(escalate_on_low_confidence=True, min_confidence=0.80),
+        )
+
+        self.assertEqual(result, high_conf_ticket)
+        self.assertEqual(result.extraction_metadata["resolved_model"], "gpt-6-luna")
+        self.assertEqual(result.extraction_metadata["escalations"][0]["reason"], "low_confidence:0.55")
 
     @patch("extract_info.services.client.chat.completions.parse")
     def test_extract_receipt_text_does_not_retry_model_refusal(self, parse):
