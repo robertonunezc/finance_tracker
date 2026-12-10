@@ -1088,6 +1088,37 @@ class ReceiptExtractionApplicationTests(TestCase):
             "1249.00",
         )
 
+    def test_reconciled_item_line_total_updates_applied_payload_and_preserves_raw_extraction(self):
+        from receipt.extraction_review import apply_extraction_result
+
+        receipt = self.create_pending_receipt()
+        payload = self.valid_payload()
+        payload["total"]["value"] = "71.28"
+        payload["total"]["source_text"] = "CREDITO BANAMEX 71.28"
+        payload["items"][0]["unit_price"]["value"] = "71.28"
+        payload["items"][0]["unit_price"]["source_text"] = "PRECIO 71.28"
+        payload["items"][0]["line_total"]["value"] = "71.20"
+        payload["items"][0]["line_total"]["source_text"] = "71.2"
+        items = [
+            ReceiptItemData(
+                name="AMZN MX MARKETPLACE",
+                unit_price=71.28,
+                line_total=71.28,
+                quantity=Decimal("1.000"),
+                category="electronics",
+            )
+        ]
+
+        result = apply_extraction_result(str(receipt.receipt_id), payload, items)
+
+        receipt.refresh_from_db()
+        item = ReceiptItem.objects.get(receipt=receipt)
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(item.line_total, Decimal("71.28"))
+        self.assertEqual(receipt.extraction_result["raw_extraction"]["items"][0]["line_total"]["value"], "71.20")
+        self.assertEqual(receipt.extraction_result["applied_payload"]["items"][0]["line_total"]["value"], "71.28")
+        self.assertTrue(receipt.extraction_result["applied_payload"]["items"][0]["line_total"]["reconciled"])
+
     def test_low_confidence_extraction_marks_receipt_needs_review(self):
         from receipt.extraction_review import apply_extraction_result
 

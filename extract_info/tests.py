@@ -461,3 +461,85 @@ class ProcessFileTaskReviewIntegrationTests(TestCase):
         update_receipt.assert_any_call("receipt-id", status="failed")
         notify_delay.assert_called_once_with("receipt-id")
         self.assertEqual(getattr(process_file_task, "autoretry_for", ()), ())
+
+    @patch("extract_info.tasks.notify_receipt_processed_task.delay")
+    @patch("extract_info.tasks.extraction_review.apply_extraction_result")
+    @patch("extract_info.tasks.extract_info_service.find_nearest_category")
+    @patch("extract_info.tasks.extract_info_service.extract_receipt_text")
+    @patch("extract_info.tasks.receipt_services.update_receipt")
+    def test_process_file_task_reconciles_clipped_line_totals_before_applying(
+        self,
+        update_receipt,
+        extract_receipt_text,
+        find_nearest_category,
+        apply_extraction_result,
+        notify_delay,
+    ):
+        from extract_info.tasks import process_file_task
+
+        extract_receipt_text.return_value = SimpleNamespace(
+            total={"value": 71.28, "source_text": "CREDITO BANAMEX 71.28", "confidence": 0.95},
+            items=[
+                SimpleNamespace(
+                    name={"value": "QUESO", "source_text": "QUESO", "confidence": 0.95},
+                    unit_price={"value": 71.28, "source_text": "PRECIO 71.28", "confidence": 0.95},
+                    line_total={"value": 71.20, "source_text": "71.2", "confidence": 0.90},
+                    quantity={"value": 1, "source_text": "1", "confidence": 0.95},
+                    category={"value": "dairy", "source_text": "QUESO", "confidence": 0.90},
+                )
+            ],
+        )
+        find_nearest_category.return_value = ("dairy", [0.1, 0.2])
+        apply_extraction_result.return_value = self.application_result("completed")
+
+        result = process_file_task.run("receipt-id", "missing.jpg", "image")
+
+        self.assertTrue(result)
+        _, kwargs = apply_extraction_result.call_args
+        self.assertEqual(kwargs["items"][0].line_total, 71.28)
+
+
+class ReconcileClippedLineTotalsTests(TestCase):
+    def test_keeps_printed_totals_when_printed_sum_balances_ticket_total(self):
+        from extract_info.tasks import reconcile_clipped_line_totals
+
+        items = [
+            ReceiptItemData(name="ITEM A", unit_price=10.00, line_total=9.50, quantity=Decimal("1.000")),
+            ReceiptItemData(name="ITEM B", unit_price=20.00, line_total=20.00, quantity=Decimal("1.000")),
+        ]
+
+        reconcile_clipped_line_totals(items, Decimal("29.50"))
+
+        self.assertEqual([item.line_total for item in items], [9.50, 20.00])
+
+    def test_adopts_computed_totals_when_computed_sum_matches_ticket_total(self):
+        from extract_info.tasks import reconcile_clipped_line_totals
+
+        items = [
+            ReceiptItemData(name="ITEM A", unit_price=32.50, line_total=32.50, quantity=Decimal("2.000")),
+            ReceiptItemData(name="COSTCO ROW", unit_price=None, line_total=100.00, quantity=Decimal("1.000")),
+        ]
+
+        reconcile_clipped_line_totals(items, Decimal("165.00"))
+
+        self.assertEqual(items[0].line_total, 65.00)
+        self.assertEqual(items[1].line_total, 100.00)
+
+    def test_fixes_clipped_tenths_even_when_ticket_total_is_also_clipped(self):
+        from extract_info.tasks import reconcile_clipped_line_totals
+
+        items = [
+            ReceiptItemData(name="ITEM 1", unit_price=71.28, line_total=71.20, quantity=Decimal("1.000")),
+            ReceiptItemData(name="ITEM 2", unit_price=22.78, line_total=22.70, quantity=Decimal("1.000")),
+            ReceiptItemData(name="ITEM 3", unit_price=23.37, line_total=23.30, quantity=Decimal("1.000")),
+            ReceiptItemData(name="UNCLIPPED", unit_price=50.00, line_total=45.00, quantity=Decimal("1.000")),
+        ]
+
+        # Ticket total was clipped at margin to 162.00 instead of 162.43
+        reconcile_clipped_line_totals(items, Decimal("162.00"))
+
+        self.assertEqual(items[0].line_total, 71.28)
+        self.assertEqual(items[1].line_total, 22.78)
+        self.assertEqual(items[2].line_total, 23.37)
+        # Large non-clipped discrepancy is not silently overwritten when total doesn't balance
+        self.assertEqual(items[3].line_total, 45.00)

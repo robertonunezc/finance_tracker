@@ -95,6 +95,11 @@ def process_file_task(self, receipt_id: str, file_path: str, file_type: str = "i
                 items.append(receipt_item)
         else:
             logger.warning("No items found in extracted data")
+
+        ticket_total = _positive_item_amount(
+            extraction_review.field_value(getattr(ticket, "total", None))
+        )
+        reconcile_clipped_line_totals(items, ticket_total)
             
         # Phase 3: Validate and persist extracted data
         application_result = extraction_review.apply_extraction_result(
@@ -176,6 +181,49 @@ def _positive_item_quantity(value):
     if quantity <= Decimal("0.000"):
         return None
     return quantity.quantize(Decimal("0.001"))
+
+
+LINE_RECONCILIATION_TOLERANCE = Decimal("0.05")
+CLIPPED_TENTH_MAX_DIFF = Decimal("0.09")
+
+
+def reconcile_clipped_line_totals(
+    items: list[ReceiptItemData],
+    ticket_total: Decimal | None,
+) -> None:
+    if not items:
+        return
+
+    def computed_row_total(item: ReceiptItemData) -> Decimal:
+        if item.unit_price is not None and not getattr(item, "is_discount", False):
+            quantity = Decimal(str(item.quantity if item.quantity is not None else Decimal("1.000")))
+            return (Decimal(str(item.unit_price)) * quantity).quantize(Decimal("0.01"))
+        return Decimal(str(item.line_total)).quantize(Decimal("0.01"))
+
+    sum_printed = sum(
+        (Decimal(str(item.line_total)).quantize(Decimal("0.01")) for item in items),
+        Decimal("0.00"),
+    )
+    sum_computed = sum((computed_row_total(item) for item in items), Decimal("0.00"))
+
+    if ticket_total is not None and abs(sum_printed - ticket_total) <= LINE_RECONCILIATION_TOLERANCE:
+        return
+
+    computed_matches_total = (
+        ticket_total is not None
+        and abs(sum_computed - ticket_total) <= LINE_RECONCILIATION_TOLERANCE
+    )
+    for item in items:
+        if item.unit_price is None or getattr(item, "is_discount", False):
+            continue
+        printed = Decimal(str(item.line_total)).quantize(Decimal("0.01"))
+        computed = computed_row_total(item)
+        looks_clipped = (
+            (printed * 10) % 1 == 0
+            and Decimal("0.00") < (computed - printed) <= CLIPPED_TENTH_MAX_DIFF
+        )
+        if computed_matches_total or looks_clipped:
+            item.line_total = float(computed)
 
 
 def should_cleanup_processed_file(file_path: str | None) -> bool:

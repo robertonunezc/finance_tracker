@@ -126,7 +126,18 @@ def build_extraction_payload(
                 payload_items.append({})
             payload_items[index].setdefault("name", _coerce_field(item.name))
             payload_items[index].setdefault("unit_price", _coerce_field(item.unit_price))
-            payload_items[index].setdefault("line_total", _coerce_field(item.line_total))
+            if "line_total" in payload_items[index]:
+                existing_line_total = _field_decimal(payload_items[index].get("line_total"))
+                item_line_total = _field_decimal(item.line_total)
+                if item_line_total is not None and existing_line_total != item_line_total:
+                    updated_line_total = _merge_field_value(
+                        payload_items[index].get("line_total"),
+                        item_line_total,
+                    )
+                    updated_line_total["reconciled"] = True
+                    payload_items[index]["line_total"] = updated_line_total
+            else:
+                payload_items[index]["line_total"] = _coerce_field(item.line_total)
             payload_items[index].setdefault("quantity", _coerce_field(item.quantity or 1))
             payload_items[index]["category"] = _merge_field_value(
                 payload_items[index].get("category"),
@@ -400,7 +411,7 @@ def _validate_source_amount(path: str, field: Any, issues: list[dict[str, Any]])
     extracted_amount = _field_decimal(field)
     if extracted_amount is None:
         return
-    if isinstance(field, Mapping) and field.get("reviewed"):
+    if isinstance(field, Mapping) and (field.get("reviewed") or field.get("reconciled")):
         return
 
     source_text = _field_source(field)

@@ -62,6 +62,7 @@ Examples:
 - "Walmart de México S.A. de C.V." -> "walmart"
 If the store name is unclear, return null.
 Extract subtotal, summary_discounts, tax, store_name, and total from the bottom summary section when present. If a field is not visible on the receipt, return null (or an empty list for summary_discounts).
+If the printed TOTAL line is clipped or cut off at the margin, verify it against the payment line right below it (e.g., CREDITO BANAMEX, TARJETA, EFECTIVO).
 For every receipt-level field and every item field, return an object with:
 - value: the normalized extracted value
 - source_text: the exact visible text snippet used as evidence
@@ -148,7 +149,7 @@ class Ticket(BaseModel):
     )
     total: Optional[AmountExtractionField] = Field(
         default=None,
-        description="Final total amount paid (e.g., TOTAL, TOTAL M.N., Total despues de Ahorro).",
+        description="Final total amount paid (e.g., TOTAL, TOTAL M.N., Total despues de Ahorro). If the TOTAL line is clipped at the margin, verify against the payment line (e.g., CREDITO BANAMEX).",
     )
     
 class ModelRefusalError(ValueError):
@@ -228,7 +229,6 @@ def extract_ticket_from_messages(
         try:
             response = client.chat.completions.parse(
                 model="gpt-6-luna",
-                temperature=1.0,
                 seed=0,
                 messages=request_messages,
                 response_format=Ticket,
@@ -370,8 +370,7 @@ def categorize_item(item:str)->str:
 
     response = client.chat.completions.create(
         model="gpt-6-luna",
-        temperature=1.0,
-        seed=0.0,
+        seed=0,
         messages=[
         {
             "role": "user",
