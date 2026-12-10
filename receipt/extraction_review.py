@@ -14,6 +14,7 @@ from receipt.models import Category, Receipt, ReceiptExtractionReview, ReceiptIt
 
 
 CONFIDENCE_THRESHOLD = 0.80
+DERIVED_TOTAL_CONFIDENCE = 0.50
 ITEM_TOTAL_TOLERANCE = Decimal("1.00")
 ITEM_LINE_MATH_TOLERANCE = Decimal("0.05")
 OPTIONAL_CONFIDENCE_PATHS = {"subtotal", "discount"}
@@ -65,6 +66,7 @@ def validate_receipt_extraction(payload: Mapping[str, Any]) -> ValidationResult:
         _json_safe(payload),
         derive_single_quantity_unit_price=True,
     )
+    _fill_missing_total_from_items(payload)
     issues: list[dict[str, Any]] = []
     confidences: list[float] = []
 
@@ -84,6 +86,8 @@ def validate_receipt_extraction(payload: Mapping[str, Any]) -> ValidationResult:
     overall_confidence = min(confidences) if confidences else 0.0
     if issues:
         overall_confidence = min(overall_confidence, CONFIDENCE_THRESHOLD - 0.01)
+    if _has_derived_total_issue(issues):
+        overall_confidence = min(overall_confidence, DERIVED_TOTAL_CONFIDENCE)
     return ValidationResult(
         overall_confidence=max(0.0, round(float(overall_confidence), 4)),
         issues=issues,
@@ -95,6 +99,7 @@ def build_extraction_payload(
     items: list[ReceiptItemData] | None = None,
     *,
     derive_single_quantity_unit_price: bool = False,
+    derive_missing_total_from_items: bool = False,
 ) -> dict[str, Any]:
     if isinstance(ticket, Mapping):
         payload = _normalize_payload_item_amounts(_json_safe(ticket))
@@ -146,10 +151,13 @@ def build_extraction_payload(
             if item.category_confidence is not None:
                 payload_items[index]["category"]["confidence"] = _clamp_confidence(item.category_confidence)
 
-    return _normalize_payload_item_amounts(
+    payload = _normalize_payload_item_amounts(
         payload,
         derive_single_quantity_unit_price=derive_single_quantity_unit_price,
     )
+    if derive_missing_total_from_items:
+        _fill_missing_total_from_items(payload)
+    return payload
 
 
 def apply_extraction_result(
@@ -162,6 +170,7 @@ def apply_extraction_result(
         raw_payload,
         items,
         derive_single_quantity_unit_price=True,
+        derive_missing_total_from_items=True,
     )
     try:
         validation = validate_receipt_extraction(payload)
@@ -252,6 +261,22 @@ def _object_item_line_total(item: Any) -> Any:
 def _validate_required_receipt_fields(payload: Mapping[str, Any], issues: list[dict[str, Any]]) -> None:
     total = payload.get("total")
     total_amount = _field_decimal(total)
+    if _is_derived_total(total) and total_amount is not None:
+        issue = _issue(
+            path="total",
+            code="total_derived_from_items",
+            message="Receipt total was missing and was prepopulated from the sum of extracted items.",
+            extracted_value=str(total_amount),
+            source_text=_field_source(total),
+        )
+        issue["details"] = {
+            "derived_total": str(total_amount),
+            "item_line_total_sum": str(total_amount),
+            "item_count": int(total.get("derived_item_count") or 0),
+        }
+        issues.append(issue)
+        return
+
     if total_amount is None:
         issues.append(_issue(
             path="total",
@@ -365,6 +390,10 @@ def _collect_field_confidence(
     if path in OPTIONAL_CONFIDENCE_PATHS and _field_is_blank(field):
         return
 
+    if path == "total" and _is_derived_total(field):
+        confidences.append(DERIVED_TOTAL_CONFIDENCE)
+        return
+
     if not isinstance(field, Mapping):
         _add_missing_confidence_issue(path, field, issues, confidences)
         return
@@ -411,7 +440,9 @@ def _validate_source_amount(path: str, field: Any, issues: list[dict[str, Any]])
     extracted_amount = _field_decimal(field)
     if extracted_amount is None:
         return
-    if isinstance(field, Mapping) and (field.get("reviewed") or field.get("reconciled")):
+    if isinstance(field, Mapping) and (
+        field.get("reviewed") or field.get("reconciled") or field.get("derived_from_items")
+    ):
         return
 
     source_text = _field_source(field)
@@ -624,6 +655,48 @@ def _positive_quantity_value(value: Any) -> Decimal | None:
 
 def _field_is_blank(field: Any) -> bool:
     return str(_field_raw_value(field) or "").strip() == ""
+
+
+def _fill_missing_total_from_items(payload: MutableMapping[str, Any]) -> None:
+    total = payload.get("total")
+    if isinstance(total, Mapping) and (total.get("reviewed") or total.get("derived_from_items")):
+        return
+    if _field_decimal(total) is not None:
+        return
+
+    items_total, valid_item_count = _sum_extracted_item_line_totals(payload)
+    if valid_item_count == 0 or items_total <= Decimal("0.00"):
+        return
+
+    payload["total"] = {
+        "value": str(items_total),
+        "source_text": _field_source(total),
+        "confidence": DERIVED_TOTAL_CONFIDENCE,
+        "derived_from_items": True,
+        "derived_item_count": valid_item_count,
+    }
+
+
+def _sum_extracted_item_line_totals(payload: Mapping[str, Any]) -> tuple[Decimal, int]:
+    items_total = Decimal("0.00")
+    valid_item_count = 0
+    for item in payload.get("items") or []:
+        if not isinstance(item, Mapping):
+            continue
+        line_total = _field_decimal(item.get("line_total"))
+        if line_total is None or line_total <= Decimal("0.00"):
+            continue
+        items_total += line_total
+        valid_item_count += 1
+    return items_total.quantize(Decimal("0.01")), valid_item_count
+
+
+def _is_derived_total(field: Any) -> bool:
+    return isinstance(field, Mapping) and bool(field.get("derived_from_items"))
+
+
+def _has_derived_total_issue(issues: list[dict[str, Any]]) -> bool:
+    return any(issue.get("code") == "total_derived_from_items" for issue in issues)
 
 
 def _fill_single_quantity_unit_price(item: MutableMapping[str, Any]) -> None:

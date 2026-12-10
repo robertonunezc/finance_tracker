@@ -1018,6 +1018,96 @@ class ReceiptExtractionValidationTests(TestCase):
 
         self.assertEqual(result.overall_confidence, 0.9)
 
+    def test_missing_total_with_items_derives_total_flags_issue_and_sets_distinct_confidence(self):
+        from receipt.extraction_review import DERIVED_TOTAL_CONFIDENCE, validate_receipt_extraction
+
+        for missing_total in (None, {"value": None, "source_text": "", "confidence": 0.0}):
+            with self.subTest(missing_total=missing_total):
+                payload = self.valid_payload()
+                payload["total"] = missing_total
+                payload["items"] = [
+                    {
+                        "name": {"value": "ITEM A", "source_text": "ITEM A 100.00", "confidence": 0.95},
+                        "unit_price": {"value": "100.00", "source_text": "100.00", "confidence": 0.95},
+                        "line_total": {"value": "100.00", "source_text": "ITEM A 100.00", "confidence": 0.95},
+                        "quantity": {"value": "1", "source_text": "1", "confidence": 0.95},
+                        "category": {"value": "groceries", "source_text": "ITEM A", "confidence": 0.95},
+                    },
+                    {
+                        "name": {"value": "ITEM B", "source_text": "ITEM B 49.50", "confidence": 0.95},
+                        "unit_price": {"value": "49.50", "source_text": "49.50", "confidence": 0.95},
+                        "line_total": {"value": "49.50", "source_text": "ITEM B 49.50", "confidence": 0.95},
+                        "quantity": {"value": "1", "source_text": "1", "confidence": 0.95},
+                        "category": {"value": "groceries", "source_text": "ITEM B", "confidence": 0.95},
+                    },
+                ]
+
+                result = validate_receipt_extraction(payload)
+
+                self.assertTrue(result.requires_review)
+                self.assertEqual(result.overall_confidence, DERIVED_TOTAL_CONFIDENCE)
+                self.assertEqual(len(result.issues), 1)
+                issue = result.issues[0]
+                self.assertEqual(issue["path"], "total")
+                self.assertEqual(issue["code"], "total_derived_from_items")
+                self.assertEqual(issue["extracted_value"], "149.50")
+                self.assertEqual(
+                    issue["details"],
+                    {
+                        "derived_total": "149.50",
+                        "item_line_total_sum": "149.50",
+                        "item_count": 2,
+                    },
+                )
+
+    def test_missing_total_with_lower_item_confidence_keeps_lower_confidence(self):
+        from receipt.extraction_review import validate_receipt_extraction
+
+        payload = self.valid_payload()
+        payload["total"] = None
+        payload["items"][0]["name"]["confidence"] = 0.30
+
+        result = validate_receipt_extraction(payload)
+
+        self.assertTrue(result.requires_review)
+        self.assertEqual(result.overall_confidence, 0.3)
+        codes = [issue["code"] for issue in result.issues]
+        self.assertIn("total_derived_from_items", codes)
+        self.assertIn("low_confidence", codes)
+
+    def test_missing_total_without_valid_items_stays_missing_required_value(self):
+        from receipt.extraction_review import validate_receipt_extraction
+
+        payload = self.valid_payload()
+        payload["total"] = None
+        payload["items"] = []
+
+        result = validate_receipt_extraction(payload)
+
+        self.assertTrue(result.requires_review)
+        self.assertEqual(result.overall_confidence, 0.0)
+        codes = [issue["code"] for issue in result.issues]
+        self.assertIn("missing_required_value", codes)
+        self.assertNotIn("total_derived_from_items", codes)
+
+    def test_reviewed_blank_total_is_not_overwritten_by_item_sum(self):
+        from receipt.extraction_review import validate_receipt_extraction
+
+        payload = self.valid_payload()
+        payload["total"] = {
+            "value": "",
+            "source_text": "",
+            "confidence": 1.0,
+            "reviewed": True,
+        }
+
+        result = validate_receipt_extraction(payload)
+
+        self.assertTrue(result.requires_review)
+        codes = [issue["code"] for issue in result.issues]
+        self.assertIn("missing_required_value", codes)
+        self.assertNotIn("total_derived_from_items", codes)
+
 
 class ReceiptExtractionApplicationTests(TestCase):
     def create_pending_receipt(self):
@@ -1148,6 +1238,29 @@ class ReceiptExtractionApplicationTests(TestCase):
         receipt.refresh_from_db()
         self.assertEqual(receipt.extraction_result["raw_extraction"]["items"][0]["category"]["value"], "other")
         self.assertEqual(receipt.extraction_result["applied_payload"]["items"][0]["category"]["value"], "electronics")
+
+    def test_missing_total_prepopulates_receipt_and_applied_payload_while_preserving_raw_extraction(self):
+        from receipt.extraction_review import DERIVED_TOTAL_CONFIDENCE, apply_extraction_result
+
+        receipt = self.create_pending_receipt()
+        payload = self.valid_payload()
+        payload["total"] = None
+
+        result = apply_extraction_result(str(receipt.receipt_id), payload, self.enriched_items())
+
+        receipt.refresh_from_db()
+        review = ReceiptExtractionReview.objects.get(receipt=receipt)
+        self.assertEqual(result.status, "needs_review")
+        self.assertEqual(result.total_amount, Decimal("1249.00"))
+        self.assertEqual(receipt.status, "needs_review")
+        self.assertEqual(receipt.total_amount, Decimal("1249.00"))
+        self.assertIsNone(receipt.extraction_result["raw_extraction"]["total"])
+        self.assertEqual(receipt.extraction_result["applied_payload"]["total"]["value"], "1249.00")
+        self.assertTrue(receipt.extraction_result["applied_payload"]["total"]["derived_from_items"])
+        self.assertEqual(review.overall_confidence, DERIVED_TOTAL_CONFIDENCE)
+        self.assertEqual(len(review.issues), 1)
+        self.assertEqual(review.issues[0]["code"], "total_derived_from_items")
+        self.assertIsNone(review.raw_extraction["total"])
 
     def test_validation_exception_falls_back_to_needs_review(self):
         from receipt.extraction_review import apply_extraction_result
@@ -1642,6 +1755,40 @@ class ReceiptReviewViewTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, 'name="total_amount" type="number" step="0.01" value=""')
         self.assertContains(response, 'name="item_0_line_total" type="number" step="0.01" value=""')
+
+    def test_detail_prepopulates_derived_total_and_allows_approval(self):
+        from receipt.extraction_review import apply_extraction_result
+
+        receipt = Receipt.objects.create(
+            user_id="derived-total-user",
+            purchase_date=timezone.now(),
+            total_amount=Decimal("0.00"),
+            image_url="receipt.jpg",
+            status="processing",
+        )
+        payload = ReceiptExtractionValidationTests().valid_payload()
+        payload["total"] = None
+        apply_extraction_result(str(receipt.receipt_id), payload, items=None)
+        self.client.force_login(self.create_staff_user())
+
+        response = self.client.get(reverse("receipt-review:detail", args=[receipt.receipt_id]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'name="total_amount" type="number" step="0.01" value="1249.00"')
+        self.assertContains(response, 'data-issue-details="blocking:total_derived_from_items"')
+        self.assertContains(response, "Prepopulated total")
+        self.assertContains(response, "0.50")
+        self.assertContains(response, "total_derived_from_items")
+
+        approve_response = self.client.post(
+            reverse("receipt-review:detail", args=[receipt.receipt_id]),
+            self.post_data(),
+        )
+        receipt.refresh_from_db()
+        review = ReceiptExtractionReview.objects.get(receipt=receipt)
+        self.assertEqual(approve_response.status_code, 302)
+        self.assertEqual(receipt.status, "completed")
+        self.assertEqual(review.status, "approved")
 
     def test_staff_can_approve_corrected_receipt(self):
         receipt = self.create_review_receipt()

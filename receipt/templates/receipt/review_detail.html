@@ -55,6 +55,10 @@
                       <div><dt>Line total</dt><dd>${{ issue.details.line_total }}</dd></div>
                       <div><dt>Difference</dt><dd>${{ issue.details.difference }}</dd></div>
                       <div><dt>Tolerance</dt><dd>${{ issue.details.tolerance }}</dd></div>
+                    {% elif issue.code == "total_derived_from_items" %}
+                      <div><dt>Prepopulated total</dt><dd>${{ issue.details.derived_total }}</dd></div>
+                      <div><dt>Item lines sum</dt><dd>${{ issue.details.item_line_total_sum }}</dd></div>
+                      <div><dt>Items summed</dt><dd>{{ issue.details.item_count }}</dd></div>
                     {% else %}
                       <div><dt>Total</dt><dd>${{ issue.details.receipt_total }}</dd></div>
                       <div><dt>Item lines</dt><dd>${{ issue.details.item_line_total_sum }}</dd></div>
