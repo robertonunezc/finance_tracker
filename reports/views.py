@@ -1,15 +1,23 @@
+import logging
 import mimetypes
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 import requests
 from django.conf import settings
+from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.http import FileResponse, Http404, StreamingHttpResponse
-from django.shortcuts import get_object_or_404, render
+from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
+from django.utils.http import url_has_allowed_host_and_scheme
+from django.views.decorators.http import require_POST
 
+from extract_info import services as extract_info_service
 from reports.services import CategorySpendingService, ReceiptItemsService
-from receipt.models import Receipt
+from receipt.models import Category, Receipt, ReceiptItem
+
+logger = logging.getLogger(__name__)
 
 
 def category_spending(request):
@@ -37,6 +45,49 @@ def receipt_items(request):
             "report": report,
         },
     )
+
+
+@login_required(login_url="/admin/login/")
+@require_POST
+def update_item_category(request, item_id):
+    item = get_object_or_404(
+        ReceiptItem.objects.select_related("receipt"),
+        pk=item_id,
+        receipt__status="completed",
+        receipt__is_active=True,
+    )
+    next_url = _safe_next_url(request, request.POST.get("next"))
+    new_category = (request.POST.get("category") or "").strip()
+    if new_category not in Category.values:
+        messages.error(request, "Choose a valid category.")
+        return redirect(next_url)
+
+    item.category = new_category
+    item.category_confidence = 1.0
+    update_fields = ["category", "category_confidence"]
+    if item.embedding is None and item.name:
+        try:
+            item.embedding = extract_info_service.generate_embedding(item.name)
+            update_fields.append("embedding")
+        except Exception:
+            logger.warning(
+                "Failed to generate embedding while updating category for item %s",
+                item.pk,
+                exc_info=True,
+            )
+    item.save(update_fields=update_fields)
+    messages.success(request, f"Updated category for {item.name}.")
+    return redirect(next_url)
+
+
+def _safe_next_url(request, candidate):
+    if candidate and url_has_allowed_host_and_scheme(
+        url=candidate,
+        allowed_hosts={request.get_host()},
+        require_https=request.is_secure(),
+    ):
+        return candidate
+    return reverse("reports:receipt-items")
 
 
 @login_required(login_url="/admin/login/")

@@ -12,5 +12,10 @@ urlpatterns = [
         views.receipt_ticket_image,
         name="receipt-ticket-image",
     ),
+    path(
+        "items/<int:item_id>/category/",
+        views.update_item_category,
+        name="update-item-category",
+    ),
     path("items/", views.receipt_items, name="receipt-items"),
 ]

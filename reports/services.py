@@ -7,6 +7,7 @@ from django.db.models import DecimalField, Sum
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
+from receipt import extraction_review
 from receipt.formatting import format_quantity
 from receipt.models import Category, Receipt, ReceiptItem
 
@@ -31,6 +32,7 @@ class CategorySpendingReport:
 
 @dataclass(frozen=True)
 class ReceiptItemReportRow:
+    item_id: int
     receipt_id: str
     name: str
     category: str
@@ -41,6 +43,9 @@ class ReceiptItemReportRow:
     quantity: str
     unit_price: Decimal
     line_total: Decimal
+    category_confidence: float | None = None
+    category_confidence_pct: int | None = None
+    category_uncertain: bool = False
 
 
 @dataclass(frozen=True)
@@ -54,6 +59,8 @@ class ReceiptItemsReport:
     rows: list[ReceiptItemReportRow]
     item_count: int
     total_amount: Decimal
+    uncertain_category_count: int = 0
+    uncertain_only: bool = False
     error: str | None = None
 
 
@@ -173,6 +180,12 @@ class ReceiptItemsService:
     def build_report(cls, params: Mapping[str, str]) -> ReceiptItemsReport:
         category = params.get("category", "")
         store_name = params.get("store_name", "")
+        uncertain_only = str(params.get("uncertain_category", "")).strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
         error = None
 
         if category and category not in Category.values:
@@ -186,8 +199,15 @@ class ReceiptItemsService:
             error = str(exc)
 
         store_options = cls._store_options()
-        rows = cls._item_rows(start_date, end_date, category, store_name)
+        rows = cls._item_rows(
+            start_date,
+            end_date,
+            category,
+            store_name,
+            uncertain_only=uncertain_only,
+        )
         total_amount = sum((row.line_total for row in rows), Decimal("0.00"))
+        uncertain_category_count = sum(1 for row in rows if row.category_uncertain)
 
         return ReceiptItemsReport(
             start_date=start_date,
@@ -199,6 +219,8 @@ class ReceiptItemsService:
             rows=rows,
             item_count=len(rows),
             total_amount=total_amount,
+            uncertain_category_count=uncertain_category_count,
+            uncertain_only=uncertain_only,
             error=error,
         )
 
@@ -240,6 +262,8 @@ class ReceiptItemsService:
         end_date: date,
         category: str,
         store_name: str,
+        *,
+        uncertain_only: bool = False,
     ) -> list[ReceiptItemReportRow]:
         current_tz = timezone.get_current_timezone()
         start_at = timezone.make_aware(
@@ -262,10 +286,15 @@ class ReceiptItemsService:
             queryset = queryset.filter(category=category)
         if store_name:
             queryset = queryset.filter(receipt__store_name=store_name)
+        if uncertain_only:
+            queryset = queryset.filter(
+                category_confidence__lt=extraction_review.CONFIDENCE_THRESHOLD
+            )
 
         labels = dict(Category.choices)
         return [
             ReceiptItemReportRow(
+                item_id=item.pk,
                 receipt_id=str(item.receipt.receipt_id),
                 name=item.name,
                 category=item.category,
@@ -278,6 +307,15 @@ class ReceiptItemsService:
                 quantity=format_quantity(item.quantity),
                 unit_price=Decimal(str(item.unit_price or "0.00")),
                 line_total=Decimal(str(item.line_total)),
+                category_confidence=item.category_confidence,
+                category_confidence_pct=(
+                    round(item.category_confidence * 100)
+                    if item.category_confidence is not None
+                    else None
+                ),
+                category_uncertain=extraction_review.category_needs_review(
+                    item.category_confidence
+                ),
             )
             for item in queryset
         ]

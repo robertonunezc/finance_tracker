@@ -27,12 +27,15 @@ logger = logging.getLogger(__name__)
 
 @staff_member_required
 def receipt_list(request):
-    receipts = (
-        Receipt.objects.filter(is_active=True)
-        .annotate(item_count=Count("items"))
-        .order_by("-updated_at", "-created_at")
+    result = receipt_services.filter_active_receipts(request.GET)
+    return render(
+        request,
+        "receipt/list.html",
+        {
+            "receipts": result.receipts,
+            "filters": result,
+        },
     )
-    return render(request, "receipt/list.html", {"receipts": receipts})
 
 
 @staff_member_required
@@ -144,7 +147,9 @@ def review_queue(request):
             "review": review,
             "receipt": review.receipt,
             "first_item": review.receipt.items.first(),
-            "issue_count": len(review.issues or []),
+            "issue_count": sum(
+                1 for issue in (review.issues or []) if extraction_review.is_blocking_issue(issue)
+            ),
         }
         for review in reviews
     ]
@@ -183,7 +188,11 @@ def review_detail(request, receipt_id):
             messages.success(request, "Corrections saved.")
         return redirect(reverse("receipt-review:detail", args=[receipt.receipt_id]))
 
-    issue_map = _group_issues_by_path(review.issues or [])
+    all_issues = review.issues or []
+    blocking_issues = [
+        issue for issue in all_issues if extraction_review.is_blocking_issue(issue)
+    ]
+    issue_map = _group_issues_by_path(all_issues)
     display_payload = _review_display_payload(receipt, review)
     item_rows = _build_item_rows(receipt, display_payload, issue_map)
     return render(
@@ -194,6 +203,7 @@ def review_detail(request, receipt_id):
             "source_image_url": _source_image_url(receipt),
             "receipt_field_values": _receipt_field_values(display_payload),
             "review": review,
+            "blocking_issues": blocking_issues,
             "item_rows": item_rows,
             "category_options": Category.choices,
             "receipt_field_issues": {
@@ -237,11 +247,16 @@ def _review_display_payload(receipt, review):
 
 
 def _receipt_field_values(payload):
+    discount_display = _field_display(payload.get("discount"))
+    if not discount_display:
+        summary_discount = extraction_review.payload_discount_value(payload)
+        if summary_discount is not None:
+            discount_display = str(summary_discount)
     return {
         "store_name": _field_display(payload.get("store_name")),
         "total": _field_display(payload.get("total")),
         "subtotal": _field_display(payload.get("subtotal")),
-        "discount": _field_display(payload.get("discount")),
+        "discount": discount_display,
     }
 
 

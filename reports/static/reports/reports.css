@@ -15,6 +15,10 @@
 .item-report-table th, .item-report-table td { white-space:nowrap; }
 .ticket-image-link { font-weight:600; text-decoration:none; }
 .ticket-image-link:hover, .ticket-image-link:focus { text-decoration:underline; text-underline-offset:.2rem; }
+.category-uncertain-cell { display:flex; flex-direction:column; gap:.35rem; min-width:13rem; }
+.category-uncertain-badge { align-self:flex-start; background:#fffbeb; border:1px solid #fde68a; border-radius:.45rem; color:#b45309; font-size:.72rem; font-weight:700; line-height:1; padding:.25rem .45rem; }
+.category-quick-form { align-items:center; display:flex; gap:.35rem; }
+.category-quick-form .form-select { min-width:10rem; }
 .empty-state { align-items:center; display:flex; flex-direction:column; justify-content:center; min-height:350px; text-align:center; }
 .empty-icon { align-items:center; background:#eef0ff; border-radius:50%; color:var(--brand); display:flex; font-size:1.6rem; font-weight:700; height:4rem; justify-content:center; margin-bottom:1rem; width:4rem; }
 @media (max-width:575.98px) { .display-6{font-size:2rem}.chart-wrap{height:310px}.range-switch .btn{min-width:auto} }

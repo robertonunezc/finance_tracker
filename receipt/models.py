@@ -104,6 +104,7 @@ class ReceiptItem(models.Model):
     line_total = models.DecimalField(max_digits=10, decimal_places=2)
     quantity = models.DecimalField(max_digits=10, decimal_places=3, default=Decimal("1.000"))
     category = models.CharField(max_length=20, choices=CATEGORY_CHOICES, default=Category.OTHER)
+    category_confidence = models.FloatField(null=True, blank=True)
     embedding = VectorField(dimensions=1536,null=True, blank=True)
 
     @property

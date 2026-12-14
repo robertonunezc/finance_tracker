@@ -1,16 +1,22 @@
 import hashlib
 import uuid
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import List, Mapping, Optional
 from urllib.parse import urlparse
 
-from handle_files.services.upload import UploadServiceFactory
-from .models import Receipt, ReceiptExtractionReview, ReceiptItem
-from typing import List, Optional
-from decimal import Decimal
 from django.db import IntegrityError, transaction
+from django.db.models import Count, Exists, OuterRef, Q, QuerySet, TextField
+from django.db.models.functions import Cast
 from django.utils import timezone
-from .dataclasses import ReceiptData, ReceiptLookupResult, ReceiptUploadRequest, ReceiptUploadResult
 from pgvector.django import CosineDistance
+
+from handle_files.services.upload import UploadServiceFactory
+from . import extraction_review
+from .dataclasses import ReceiptData, ReceiptLookupResult, ReceiptUploadRequest, ReceiptUploadResult
+from .models import STATUS_CHOICES, Receipt, ReceiptExtractionReview, ReceiptItem, ReceiptSource
 
 
 def _receipt_to_lookup_result(receipt: Receipt, created: bool = False) -> ReceiptLookupResult:
@@ -346,3 +352,159 @@ def deactivate_receipt(receipt_id: str) -> Receipt:
 
 def infer_receipt_file_type(image_url: str) -> str:
     return "pdf" if Path(urlparse(image_url).path).suffix.lower() == ".pdf" else "image"
+
+
+@dataclass(frozen=True)
+class ReceiptListResult:
+    receipts: QuerySet
+    query: str
+    start_date: str
+    end_date: str
+    selected_status: str
+    status_options: list[tuple[str, str]]
+    has_filters: bool
+    error: str | None = None
+
+
+def _parse_search_decimal(raw_query: str) -> tuple[Optional[Decimal], str]:
+    normalized = raw_query.replace("$", "").replace(",", "").strip()
+    if not normalized:
+        return None, ""
+    try:
+        value = Decimal(normalized)
+    except InvalidOperation:
+        return None, ""
+    if not value.is_finite():
+        return None, ""
+    return value, normalized
+
+
+def _parse_search_uuid(raw_query: str) -> Optional[uuid.UUID]:
+    try:
+        return uuid.UUID(raw_query)
+    except (ValueError, AttributeError):
+        return None
+
+
+def filter_active_receipts(params: Mapping[str, str]) -> ReceiptListResult:
+    query = (params.get("q") or "").strip()
+    start_raw = (params.get("start_date") or "").strip()
+    end_raw = (params.get("end_date") or "").strip()
+    status = (params.get("status") or "").strip()
+    error: str | None = None
+
+    queryset = (
+        Receipt.objects.filter(is_active=True)
+        .annotate(
+            item_count=Count("items"),
+            uncertain_category_count=Count(
+                "items",
+                filter=Q(items__category_confidence__lt=extraction_review.CONFIDENCE_THRESHOLD),
+            ),
+        )
+        .order_by("-updated_at", "-created_at")
+    )
+
+    valid_statuses = {value for value, _ in STATUS_CHOICES}
+    if status and status not in valid_statuses:
+        status = ""
+        error = "Choose a valid status."
+
+    start_date: Optional[date] = None
+    end_date: Optional[date] = None
+    date_error = False
+
+    if start_raw:
+        try:
+            start_date = date.fromisoformat(start_raw)
+        except ValueError:
+            date_error = True
+            error = "Enter a valid start and end date."
+
+    if end_raw:
+        try:
+            end_date = date.fromisoformat(end_raw)
+        except ValueError:
+            date_error = True
+            error = "Enter a valid start and end date."
+
+    if not date_error and start_date and end_date and start_date > end_date:
+        date_error = True
+        error = "The start date must be before or equal to the end date."
+
+    if date_error:
+        queryset = queryset.none()
+    else:
+        current_tz = timezone.get_current_timezone()
+        if start_date:
+            start_at = timezone.make_aware(datetime.combine(start_date, time.min), current_tz)
+            queryset = queryset.filter(purchase_date__gte=start_at)
+        if end_date:
+            end_at = timezone.make_aware(
+                datetime.combine(end_date + timedelta(days=1), time.min), current_tz
+            )
+            queryset = queryset.filter(purchase_date__lt=end_at)
+
+    if status:
+        queryset = queryset.filter(status=status)
+
+    if query and not date_error:
+        queryset = queryset.annotate(
+            receipt_id_text=Cast("receipt_id", TextField()),
+            matching_item=Exists(
+                ReceiptItem.objects.filter(receipt_id=OuterRef("pk"), name__icontains=query)
+            ),
+        )
+        search_q = (
+            Q(receipt_id_text__icontains=query)
+            | Q(store_name__icontains=query)
+            | Q(user_id__icontains=query)
+            | Q(image_url__icontains=query)
+            | Q(matching_item=True)
+        )
+
+        parsed_uuid = _parse_search_uuid(query)
+        if parsed_uuid is not None:
+            search_q |= Q(receipt_id=parsed_uuid)
+
+        query_lower = query.lower()
+        matching_sources = [
+            value
+            for value, label in ReceiptSource.choices
+            if query_lower in value.lower() or query_lower in label.lower()
+        ]
+        if matching_sources:
+            search_q |= Q(source_type__in=matching_sources)
+
+        amount_value, normalized_amount = _parse_search_decimal(query)
+        if amount_value is not None:
+            queryset = queryset.annotate(
+                total_amount_text=Cast("total_amount", TextField()),
+                subtotal_amount_text=Cast("subtotal_amount", TextField()),
+                discount_amount_text=Cast("discount_amount", TextField()),
+            )
+            search_q |= (
+                Q(total_amount_text__icontains=normalized_amount)
+                | Q(subtotal_amount_text__icontains=normalized_amount)
+                | Q(discount_amount_text__icontains=normalized_amount)
+            )
+            if abs(amount_value) < Decimal("100000000"):
+                search_q |= (
+                    Q(total_amount=amount_value)
+                    | Q(subtotal_amount=amount_value)
+                    | Q(discount_amount=amount_value)
+                )
+
+        queryset = queryset.filter(search_q)
+
+    has_filters = bool(query or start_raw or end_raw or status)
+    return ReceiptListResult(
+        receipts=queryset,
+        query=query,
+        start_date=start_raw,
+        end_date=end_raw,
+        selected_status=status,
+        status_options=list(STATUS_CHOICES),
+        has_filters=has_filters,
+        error=error,
+    )

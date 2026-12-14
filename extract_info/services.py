@@ -195,7 +195,7 @@ def _min_ticket_confidence(ticket: Ticket) -> float | None:
             if field is not None and getattr(field, "confidence", None) is not None:
                 confidences.append(float(field.confidence))
     for item in getattr(ticket, "items", None) or []:
-        for attr in ("name", "unit_price", "line_total", "quantity", "category"):
+        for attr in ("name", "unit_price", "line_total", "quantity"):
             field = getattr(item, attr, None)
             if field is not None and getattr(field, "confidence", None) is not None:
                 confidences.append(float(field.confidence))
@@ -741,7 +741,7 @@ def transcribe_and_extract_text(audio_path:str):
 
 
 
-def find_nearest_category(item_name_string:str)->tuple[str, list[float]]:
+def find_nearest_category(item_name_string: str) -> tuple[str | None, list[float], float | None]:
     # 1. Generate embedding for the newly extracted item
     new_vector = generate_embedding(item_name_string)
     # 2. Query Postgres for the closest match in your history
@@ -753,6 +753,6 @@ def find_nearest_category(item_name_string:str)->tuple[str, list[float]]:
         logger.info(f"Found similar category: {closest_match.category} with distance {closest_match.distance}")
         logger.info(f"Item name: {item_name_string}")
         logger.info(f"Closest match: {closest_match.name}")
-        return closest_match.category, new_vector
-        
-    return None, new_vector
+        return closest_match.category, new_vector, float(closest_match.distance)
+
+    return None, new_vector, None

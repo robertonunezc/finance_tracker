@@ -1016,7 +1016,85 @@ class ReceiptExtractionValidationTests(TestCase):
 
         result = validate_receipt_extraction(payload)
 
-        self.assertEqual(result.overall_confidence, 0.9)
+        self.assertEqual(result.overall_confidence, 0.93)
+
+    def test_low_category_confidence_is_non_blocking_warning_when_financials_reconcile(self):
+        from receipt.extraction_review import validate_receipt_extraction
+
+        payload = self.valid_payload()
+        payload["items"][0]["category"]["confidence"] = 0.45
+
+        result = validate_receipt_extraction(payload)
+
+        self.assertFalse(result.requires_review)
+        self.assertEqual(result.blocking_issues, [])
+        self.assertEqual(result.overall_confidence, 0.93)
+        self.assertEqual(len(result.warning_issues), 1)
+        warning = result.warning_issues[0]
+        self.assertEqual(warning["path"], "items[0].category")
+        self.assertEqual(warning["code"], "low_confidence")
+        self.assertEqual(warning["severity"], "warning")
+        self.assertEqual(warning["details"], {"confidence": 0.45})
+
+    def test_low_item_name_confidence_is_non_blocking_warning_when_financials_reconcile(self):
+        from receipt.extraction_review import validate_receipt_extraction
+
+        payload = self.valid_payload()
+        payload["items"][0]["name"]["confidence"] = 0.45
+
+        result = validate_receipt_extraction(payload)
+
+        self.assertFalse(result.requires_review)
+        self.assertEqual(result.blocking_issues, [])
+        self.assertEqual(result.overall_confidence, 0.93)
+        self.assertEqual(len(result.warning_issues), 1)
+        warning = result.warning_issues[0]
+        self.assertEqual(warning["path"], "items[0].name")
+        self.assertEqual(warning["code"], "low_confidence")
+        self.assertEqual(warning["severity"], "warning")
+        self.assertEqual(warning["details"], {"confidence": 0.45})
+
+    def test_low_and_missing_store_name_confidence_is_non_blocking_warning(self):
+        from receipt.extraction_review import validate_receipt_extraction
+
+        payload = self.valid_payload()
+        payload["store_name"] = None
+
+        result = validate_receipt_extraction(payload)
+
+        self.assertFalse(result.requires_review)
+        self.assertEqual(result.blocking_issues, [])
+        self.assertEqual(result.overall_confidence, 0.93)
+        self.assertEqual(len(result.warning_issues), 1)
+        self.assertEqual(result.warning_issues[0]["path"], "store_name")
+        self.assertEqual(result.warning_issues[0]["code"], "missing_confidence")
+        self.assertEqual(result.warning_issues[0]["severity"], "warning")
+
+        payload = self.valid_payload()
+        payload["store_name"]["confidence"] = 0.40
+
+        result = validate_receipt_extraction(payload)
+
+        self.assertFalse(result.requires_review)
+        self.assertEqual(result.blocking_issues, [])
+        self.assertEqual(result.warning_issues[0]["path"], "store_name")
+        self.assertEqual(result.warning_issues[0]["code"], "low_confidence")
+        self.assertEqual(result.warning_issues[0]["severity"], "warning")
+
+    def test_missing_category_confidence_is_non_blocking_warning(self):
+        from receipt.extraction_review import validate_receipt_extraction
+
+        payload = self.valid_payload()
+        payload["items"][0]["category"].pop("confidence")
+
+        result = validate_receipt_extraction(payload)
+
+        self.assertFalse(result.requires_review)
+        self.assertEqual(result.blocking_issues, [])
+        self.assertEqual(len(result.warning_issues), 1)
+        self.assertEqual(result.warning_issues[0]["path"], "items[0].category")
+        self.assertEqual(result.warning_issues[0]["code"], "missing_confidence")
+        self.assertEqual(result.warning_issues[0]["severity"], "warning")
 
     def test_missing_total_with_items_derives_total_flags_issue_and_sets_distinct_confidence(self):
         from receipt.extraction_review import DERIVED_TOTAL_CONFIDENCE, validate_receipt_extraction
@@ -1065,7 +1143,7 @@ class ReceiptExtractionValidationTests(TestCase):
 
         payload = self.valid_payload()
         payload["total"] = None
-        payload["items"][0]["name"]["confidence"] = 0.30
+        payload["items"][0]["line_total"]["confidence"] = 0.30
 
         result = validate_receipt_extraction(payload)
 
@@ -1225,6 +1303,35 @@ class ReceiptExtractionApplicationTests(TestCase):
         self.assertEqual(review.status, "needs_review")
         self.assertEqual(review.issues[0]["code"], "low_confidence")
         self.assertEqual(review.raw_extraction["items"][0]["line_total"]["confidence"], 0.62)
+
+    def test_low_category_confidence_auto_approves_receipt_and_persists_item_confidence(self):
+        from receipt.dataclasses import ReceiptItem as ReceiptItemData
+        from receipt.extraction_review import apply_extraction_result
+
+        receipt = self.create_pending_receipt()
+        payload = self.valid_payload()
+        payload["items"][0]["category"]["confidence"] = 0.42
+        items = [
+            ReceiptItemData(
+                name="AMZN MX MARKETPLACE",
+                unit_price=1249.00,
+                line_total=1249.00,
+                quantity=1,
+                category="electronics",
+                category_confidence=0.42,
+            )
+        ]
+
+        result = apply_extraction_result(str(receipt.receipt_id), payload, items)
+
+        receipt.refresh_from_db()
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(receipt.status, "completed")
+        self.assertFalse(ReceiptExtractionReview.objects.filter(receipt=receipt).exists())
+        saved_item = receipt.items.get()
+        self.assertEqual(saved_item.category_confidence, 0.42)
+        self.assertEqual(len(result.validation.warning_issues), 1)
+        self.assertEqual(result.validation.warning_issues[0]["path"], "items[0].category")
 
     def test_raw_extraction_preserves_original_llm_category_before_enrichment(self):
         from receipt.extraction_review import apply_extraction_result
@@ -1639,6 +1746,33 @@ class ReceiptReviewViewTests(TestCase):
         self.assertContains(response, 'data-field-issues="items[0].line_total"')
         self.assertContains(response, "low_confidence")
 
+    def test_detail_separates_non_blocking_category_warning_from_blocking_issues(self):
+        from receipt.extraction_review import apply_extraction_result
+
+        receipt = Receipt.objects.create(
+            user_id="category-warning-review-user",
+            purchase_date=timezone.now(),
+            total_amount=Decimal("0.00"),
+            image_url="receipt.jpg",
+            status="processing",
+        )
+        payload = ReceiptExtractionValidationTests().valid_payload()
+        payload["items"][0]["line_total"]["confidence"] = 0.55
+        payload["items"][0]["category"]["confidence"] = 0.40
+        apply_extraction_result(str(receipt.receipt_id), payload, items=None)
+        self.client.force_login(self.create_staff_user())
+
+        queue_response = self.client.get(reverse("receipt-review:queue"))
+        self.assertEqual(queue_response.status_code, 200)
+        self.assertContains(queue_response, '<span class="issue-pill">1</span>', html=True)
+
+        detail_response = self.client.get(reverse("receipt-review:detail", args=[receipt.receipt_id]))
+        self.assertEqual(detail_response.status_code, 200)
+        self.assertContains(detail_response, "items[0].line_total · low_confidence")
+        self.assertNotContains(detail_response, "items[0].category · low_confidence")
+        self.assertContains(detail_response, 'data-field-issues="items[0].category"')
+        self.assertContains(detail_response, "field-issue-warning")
+
     def test_detail_renders_item_sum_mismatch_compared_values_only_in_blocking_issues(self):
         from receipt.extraction_review import apply_extraction_result
 
@@ -2051,6 +2185,19 @@ class ReceiptManagementViewTests(TestCase):
         self.assertContains(response, "Reprocess")
         self.assertContains(response, "Delete")
 
+    def test_staff_receipt_list_shows_uncertain_category_badge_for_completed_receipt(self):
+        receipt = self.create_receipt(is_active=True)
+        item = receipt.items.get()
+        item.category_confidence = 0.45
+        item.save(update_fields=["category_confidence"])
+        self.client.force_login(self.create_staff_user())
+
+        response = self.client.get(reverse("receipt-review:list"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "1 uncertain category")
+        self.assertContains(response, f"{reverse('reports:receipt-items')}?uncertain_category=1")
+
     @patch("receipt.views.process_file_task.delay")
     def test_reprocess_action_resets_receipt_and_enqueues_processing(self, delay):
         receipt = self.create_receipt()
@@ -2099,6 +2246,211 @@ class ReceiptManagementViewTests(TestCase):
         receipt.refresh_from_db()
         self.assertFalse(receipt.is_active)
         self.assertNotContains(response, str(receipt.receipt_id))
+
+    def test_receipt_list_search_matches_id_store_item_amount_and_source(self):
+        import uuid
+        from datetime import datetime
+        from receipt.models import ReceiptSource
+
+        first = Receipt.objects.create(
+            receipt_id=uuid.UUID("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"),
+            user_id="alice",
+            purchase_date=timezone.make_aware(datetime(2026, 3, 10, 12, 0)),
+            total_amount=Decimal("1250.50"),
+            subtotal_amount=Decimal("1300.50"),
+            discount_amount=Decimal("50.00"),
+            store_name="Costco Wholesale",
+            source_type=ReceiptSource.MANUAL_UPLOAD,
+            image_url="media/uploads/costco.jpg",
+            status="completed",
+            is_active=True,
+        )
+        ReceiptItem.objects.create(
+            receipt=first,
+            name="Olive Oil",
+            unit_price=Decimal("250.50"),
+            line_total=Decimal("250.50"),
+            quantity=1,
+            category="groceries",
+        )
+        ReceiptItem.objects.create(
+            receipt=first,
+            name="Coffee Beans",
+            unit_price=Decimal("1000.00"),
+            line_total=Decimal("1000.00"),
+            quantity=1,
+            category="beverages",
+        )
+        second = Receipt.objects.create(
+            receipt_id=uuid.UUID("11111111-2222-4333-8555-666666666666"),
+            user_id="bob",
+            purchase_date=timezone.make_aware(datetime(2026, 3, 20, 12, 0)),
+            total_amount=Decimal("42.00"),
+            store_name="Oxxo",
+            source_type=ReceiptSource.TELEGRAM,
+            image_url="media/uploads/oxxo.jpg",
+            status="needs_review",
+            is_active=True,
+        )
+        ReceiptItem.objects.create(
+            receipt=second,
+            name="Sparkling Water",
+            unit_price=Decimal("42.00"),
+            line_total=Decimal("42.00"),
+            quantity=1,
+            category="beverages",
+        )
+        self.client.force_login(self.create_staff_user())
+
+        # Partial UUID
+        partial_id = str(first.receipt_id)[:8]
+        response = self.client.get(reverse("receipt-review:list"), {"q": partial_id})
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, str(first.receipt_id))
+        self.assertNotContains(response, str(second.receipt_id))
+
+        # Undashed UUID
+        response = self.client.get(reverse("receipt-review:list"), {"q": first.receipt_id.hex})
+        self.assertContains(response, str(first.receipt_id))
+        self.assertNotContains(response, str(second.receipt_id))
+
+        # Store name (case-insensitive)
+        response = self.client.get(reverse("receipt-review:list"), {"q": "costco"})
+        self.assertContains(response, str(first.receipt_id))
+        self.assertNotContains(response, str(second.receipt_id))
+
+        # Item name (preserves accurate item_count = 2)
+        response = self.client.get(reverse("receipt-review:list"), {"q": "olive oil"})
+        self.assertContains(response, str(first.receipt_id))
+        self.assertNotContains(response, str(second.receipt_id))
+        matched_receipts = list(response.context["receipts"])
+        self.assertEqual(len(matched_receipts), 1)
+        self.assertEqual(matched_receipts[0].item_count, 2)
+
+        # Formatted amount with $ and comma
+        response = self.client.get(reverse("receipt-review:list"), {"q": "$1,250.50"})
+        self.assertContains(response, str(first.receipt_id))
+        self.assertNotContains(response, str(second.receipt_id))
+
+        # Partial amount
+        response = self.client.get(reverse("receipt-review:list"), {"q": "42"})
+        self.assertContains(response, str(second.receipt_id))
+        self.assertNotContains(response, str(first.receipt_id))
+
+        # Source display label
+        response = self.client.get(reverse("receipt-review:list"), {"q": "manual upload"})
+        self.assertContains(response, str(first.receipt_id))
+        self.assertNotContains(response, str(second.receipt_id))
+
+    def test_receipt_list_filters_by_status_and_date_range(self):
+        from datetime import datetime
+
+        march_completed = Receipt.objects.create(
+            user_id="u1",
+            purchase_date=timezone.make_aware(datetime(2026, 3, 5, 10, 0)),
+            total_amount=Decimal("100.00"),
+            store_name="Soriana",
+            status="completed",
+            is_active=True,
+        )
+        march_review = Receipt.objects.create(
+            user_id="u1",
+            purchase_date=timezone.make_aware(datetime(2026, 3, 15, 10, 0)),
+            total_amount=Decimal("200.00"),
+            store_name="Soriana",
+            status="needs_review",
+            is_active=True,
+        )
+        april_completed = Receipt.objects.create(
+            user_id="u1",
+            purchase_date=timezone.make_aware(datetime(2026, 4, 2, 10, 0)),
+            total_amount=Decimal("300.00"),
+            store_name="HEB",
+            status="completed",
+            is_active=True,
+        )
+        self.client.force_login(self.create_staff_user())
+
+        # Status filter only
+        response = self.client.get(reverse("receipt-review:list"), {"status": "needs_review"})
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, str(march_review.receipt_id))
+        self.assertNotContains(response, str(march_completed.receipt_id))
+        self.assertNotContains(response, str(april_completed.receipt_id))
+
+        # Date range filter (both start and end)
+        response = self.client.get(
+            reverse("receipt-review:list"),
+            {"start_date": "2026-03-01", "end_date": "2026-03-31"},
+        )
+        self.assertContains(response, str(march_completed.receipt_id))
+        self.assertContains(response, str(march_review.receipt_id))
+        self.assertNotContains(response, str(april_completed.receipt_id))
+
+        # Start date only
+        response = self.client.get(reverse("receipt-review:list"), {"start_date": "2026-03-10"})
+        self.assertNotContains(response, str(march_completed.receipt_id))
+        self.assertContains(response, str(march_review.receipt_id))
+        self.assertContains(response, str(april_completed.receipt_id))
+
+        # End date only
+        response = self.client.get(reverse("receipt-review:list"), {"end_date": "2026-03-10"})
+        self.assertContains(response, str(march_completed.receipt_id))
+        self.assertNotContains(response, str(march_review.receipt_id))
+        self.assertNotContains(response, str(april_completed.receipt_id))
+
+        # Combined search + status + date range
+        response = self.client.get(
+            reverse("receipt-review:list"),
+            {
+                "q": "soriana",
+                "status": "completed",
+                "start_date": "2026-03-01",
+                "end_date": "2026-03-31",
+            },
+        )
+        self.assertContains(response, str(march_completed.receipt_id))
+        self.assertNotContains(response, str(march_review.receipt_id))
+        self.assertNotContains(response, str(april_completed.receipt_id))
+
+    def test_receipt_list_handles_invalid_date_range_and_status(self):
+        receipt = self.create_receipt()
+        self.client.force_login(self.create_staff_user())
+
+        response = self.client.get(
+            reverse("receipt-review:list"),
+            {"start_date": "2026-04-10", "end_date": "2026-04-01"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "The start date must be before or equal to the end date.")
+        self.assertNotContains(response, str(receipt.receipt_id))
+
+        response = self.client.get(reverse("receipt-review:list"), {"start_date": "not-a-date"})
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Enter a valid start and end date.")
+        self.assertNotContains(response, str(receipt.receipt_id))
+
+        response = self.client.get(reverse("receipt-review:list"), {"status": "invalid_status"})
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Choose a valid status.")
+        self.assertContains(response, str(receipt.receipt_id))
+
+    def test_receipt_list_shows_review_link_only_for_needs_review_receipts(self):
+        needs_review = self.create_receipt(status="needs_review")
+        completed = self.create_receipt(status="completed")
+        self.client.force_login(self.create_staff_user())
+
+        response = self.client.get(reverse("receipt-review:list"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(
+            response,
+            f'href="{reverse("receipt-review:detail", args=[needs_review.receipt_id])}"',
+        )
+        self.assertNotContains(
+            response,
+            f'href="{reverse("receipt-review:detail", args=[completed.receipt_id])}"',
+        )
 
 
 class ReceiptReviewReportExclusionTests(TestCase):

@@ -164,3 +164,95 @@ class ReceiptItemsTicketImageTests(TestCase):
         self.assertEqual(b"".join(response.streaming_content), b"jpeg-bytes")
         self.assertEqual(response["Content-Type"], "image/jpeg")
         get.assert_called_once_with(receipt.image_url, stream=True, timeout=15)
+
+
+class UncertainCategoryHighlightTests(TestCase):
+    def create_user(self):
+        return get_user_model().objects.create_user(
+            username="category-report-user",
+            password="password",
+        )
+
+    def create_completed_receipt_with_items(self):
+        receipt = Receipt.objects.create(
+            user_id="category-report-user",
+            purchase_date=timezone.now(),
+            total_amount=Decimal("55.00"),
+            image_url="receipt.jpg",
+            status="completed",
+            store_name="HEB",
+        )
+        uncertain_item = ReceiptItem.objects.create(
+            receipt=receipt,
+            name="MYSTERY SNACK",
+            unit_price=Decimal("25.00"),
+            line_total=Decimal("25.00"),
+            quantity=1,
+            category="other",
+            category_confidence=0.45,
+        )
+        confident_item = ReceiptItem.objects.create(
+            receipt=receipt,
+            name="LECHE ENTERA",
+            unit_price=Decimal("30.00"),
+            line_total=Decimal("30.00"),
+            quantity=1,
+            category="dairy",
+            category_confidence=0.95,
+        )
+        return receipt, uncertain_item, confident_item
+
+    def test_receipt_items_highlights_only_uncertain_category_and_supports_filter(self):
+        _, uncertain_item, _ = self.create_completed_receipt_with_items()
+        self.client.force_login(self.create_user())
+
+        response = self.client.get(reverse("reports:receipt-items"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Uncertain · 45%")
+        self.assertContains(
+            response,
+            reverse("reports:update-item-category", args=[uncertain_item.pk]),
+        )
+        self.assertContains(response, "MYSTERY SNACK")
+        self.assertContains(response, "LECHE ENTERA")
+
+        filtered = self.client.get(reverse("reports:receipt-items"), {"uncertain_category": "1"})
+        self.assertEqual(filtered.status_code, 200)
+        self.assertContains(filtered, "MYSTERY SNACK")
+        self.assertNotContains(filtered, "LECHE ENTERA")
+
+    @patch("reports.views.extract_info_service.generate_embedding", return_value=None)
+    def test_quick_category_update_saves_category_and_clears_uncertain_badge(self, _embed):
+        _, uncertain_item, _ = self.create_completed_receipt_with_items()
+        self.client.force_login(self.create_user())
+
+        response = self.client.post(
+            reverse("reports:update-item-category", args=[uncertain_item.pk]),
+            {
+                "category": "snacks",
+                "next": reverse("reports:receipt-items"),
+            },
+        )
+
+        self.assertRedirects(response, reverse("reports:receipt-items"))
+        uncertain_item.refresh_from_db()
+        self.assertEqual(uncertain_item.category, "snacks")
+        self.assertEqual(uncertain_item.category_confidence, 1.0)
+
+        after = self.client.get(reverse("reports:receipt-items"))
+        self.assertNotContains(after, "data-uncertain-category")
+
+    def test_quick_category_update_rejects_invalid_category(self):
+        _, uncertain_item, _ = self.create_completed_receipt_with_items()
+        self.client.force_login(self.create_user())
+
+        response = self.client.post(
+            reverse("reports:update-item-category", args=[uncertain_item.pk]),
+            {"category": "not_a_real_category"},
+        )
+
+        self.assertRedirects(response, reverse("reports:receipt-items"))
+        uncertain_item.refresh_from_db()
+        self.assertEqual(uncertain_item.category, "other")
+        self.assertEqual(uncertain_item.category_confidence, 0.45)

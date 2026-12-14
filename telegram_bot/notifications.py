@@ -4,6 +4,7 @@ import os
 
 from telegram import Bot
 
+from receipt import extraction_review
 from receipt.formatting import format_quantity
 from receipt.models import ReceiptExtractionReview
 
@@ -54,6 +55,10 @@ def build_receipt_processed_message(receipt) -> str:
 
 def _receipt_issue_count(receipt) -> int:
     try:
-        return len(receipt.extraction_review.issues or [])
+        return sum(
+            1
+            for issue in (receipt.extraction_review.issues or [])
+            if extraction_review.is_blocking_issue(issue)
+        )
     except ReceiptExtractionReview.DoesNotExist:
         return 0

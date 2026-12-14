@@ -40,9 +40,9 @@
           <span class="confidence-score">{{ review.overall_confidence|floatformat:2 }}</span>
           <span class="text-secondary small">overall confidence</span>
         </div>
-        {% if review.issues %}
+        {% if blocking_issues %}
           <div class="issue-list">
-            {% for issue in review.issues %}
+            {% for issue in blocking_issues %}
               <div class="issue-item">
                 <div class="fw-semibold">{{ issue.path }} · {{ issue.code }}</div>
                 <div class="text-secondary small">{{ issue.message }}</div>
@@ -93,7 +93,9 @@
             <input id="storeName" class="form-control" name="store_name" value="{{ receipt_field_values.store_name }}">
             {% if receipt_field_issues.store_name %}
               <div class="field-issue-list" data-field-issues="store_name">
-                {% for issue in receipt_field_issues.store_name %}<span class="field-issue">{{ issue.code }}</span>{% endfor %}
+                {% for issue in receipt_field_issues.store_name %}
+                  <span class="field-issue{% if issue.severity == 'warning' %} field-issue-warning{% endif %}">{{ issue.code }}</span>
+                {% endfor %}
               </div>
             {% endif %}
           </div>
@@ -159,7 +161,9 @@
                     <input class="form-control" name="item_{{ row.index }}_name" value="{{ row.item.name }}">
                     {% if row.issues.name %}
                       <div class="field-issue-list" data-field-issues="items[{{ row.index }}].name">
-                        {% for issue in row.issues.name %}<span class="field-issue">{{ issue.code }}</span>{% endfor %}
+                        {% for issue in row.issues.name %}
+                          <span class="field-issue{% if issue.severity == 'warning' %} field-issue-warning{% endif %}">{{ issue.code }}</span>
+                        {% endfor %}
                       </div>
                     {% endif %}
                   </td>
@@ -195,7 +199,9 @@
                     </select>
                     {% if row.issues.category %}
                       <div class="field-issue-list" data-field-issues="items[{{ row.index }}].category">
-                        {% for issue in row.issues.category %}<span class="field-issue">{{ issue.code }}</span>{% endfor %}
+                        {% for issue in row.issues.category %}
+                          <span class="field-issue{% if issue.severity == 'warning' %} field-issue-warning{% endif %}">{{ issue.code }}</span>
+                        {% endfor %}
                       </div>
                     {% endif %}
                   </td>

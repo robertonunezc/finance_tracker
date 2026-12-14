@@ -18,6 +18,12 @@
   </div>
 </div>
 
+{% if messages %}
+  {% for message in messages %}
+    <div class="alert alert-{{ message.tags|default:'info' }}" role="alert">{{ message }}</div>
+  {% endfor %}
+{% endif %}
+
 <section class="card report-card border-0 mb-4">
   <div class="card-body p-3 p-lg-4">
     <form method="get" class="row g-3 align-items-end" id="itemFilters">
@@ -49,6 +55,21 @@
       </div>
       <div class="col-12 col-xl-2">
         <button class="btn btn-dark w-100 px-4">Apply</button>
+      </div>
+      <div class="col-12">
+        <div class="form-check">
+          <input
+            id="uncertainCategoryFilter"
+            class="form-check-input"
+            type="checkbox"
+            name="uncertain_category"
+            value="1"
+            {% if report.uncertain_only %}checked{% endif %}
+          >
+          <label class="form-check-label small text-secondary" for="uncertainCategoryFilter">
+            Show only items with uncertain categories
+          </label>
+        </div>
       </div>
     </form>
     {% if report.error %}<div class="alert alert-danger mt-3 mb-0" role="alert">{{ report.error }}</div>{% endif %}
@@ -99,7 +120,27 @@
             {% for row in report.rows %}
               <tr>
                 <td class="fw-semibold">{{ row.name }}</td>
-                <td>{{ row.category_label }}</td>
+                <td>
+                  {% if row.category_uncertain %}
+                    <div class="category-uncertain-cell">
+                      <span class="category-uncertain-badge" data-uncertain-category>
+                        Uncertain{% if row.category_confidence_pct is not None %} · {{ row.category_confidence_pct }}%{% endif %}
+                      </span>
+                      <form method="post" action="{% url 'reports:update-item-category' row.item_id %}" class="category-quick-form">
+                        {% csrf_token %}
+                        <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                        <select class="form-select form-select-sm" name="category" aria-label="Category for {{ row.name }}">
+                          {% for value, label in report.category_options %}
+                            <option value="{{ value }}" {% if row.category == value %}selected{% endif %}>{{ label }}</option>
+                          {% endfor %}
+                        </select>
+                        <button class="btn btn-sm btn-outline-dark" type="submit">Save</button>
+                      </form>
+                    </div>
+                  {% else %}
+                    {{ row.category_label }}
+                  {% endif %}
+                </td>
                 <td>{{ row.store_name }}</td>
                 <td>
                   {% if row.has_ticket_image %}

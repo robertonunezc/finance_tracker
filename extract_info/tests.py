@@ -428,6 +428,43 @@ class TicketExtractionRetryTests(TestCase):
         self.assertEqual(result.extraction_metadata["escalations"][0]["reason"], "low_confidence:0.55")
 
     @patch("extract_info.services.client.chat.completions.parse")
+    def test_does_not_escalate_when_only_category_confidence_is_low(self, parse):
+        from extract_info.services import (
+            ExtractionFallbackConfig,
+            ExtractionModelTier,
+            extract_ticket_from_messages,
+        )
+
+        low_cat_ticket = Ticket(
+            items=[
+                Item(
+                    name=TextExtractionField(value="LECHE", source_text="LECHE", confidence=0.95),
+                    unit_price=AmountExtractionField(value=42.5, source_text="$42.50", confidence=0.95),
+                    line_total=AmountExtractionField(value=42.5, source_text="$42.50", confidence=0.95),
+                    quantity=QuantityExtractionField(value=1, source_text="1", confidence=0.95),
+                    category=CategoryExtractionField(value="other", source_text="LECHE", confidence=0.35),
+                )
+            ],
+            total=AmountExtractionField(value=42.5, source_text="$42.50", confidence=0.95),
+        )
+        tiers = (
+            ExtractionModelTier("gpt-4o-mini", max_attempts=1),
+            ExtractionModelTier("gpt-6-luna", max_attempts=1),
+        )
+        parse.return_value = self.response(low_cat_ticket)
+
+        result = extract_ticket_from_messages(
+            [{"role": "user", "content": [{"type": "text", "text": "extract"}]}],
+            tiers=tiers,
+            fallback=ExtractionFallbackConfig(escalate_on_low_confidence=True, min_confidence=0.80),
+        )
+
+        self.assertEqual(result, low_cat_ticket)
+        self.assertEqual(result.extraction_metadata["resolved_model"], "gpt-4o-mini")
+        self.assertEqual(result.extraction_metadata["escalations"], [])
+        self.assertEqual(parse.call_count, 1)
+
+    @patch("extract_info.services.client.chat.completions.parse")
     def test_extraction_logs_and_tracks_tokens_cost_and_attempt_history(self, parse):
         from extract_info.services import (
             ExtractionModelTier,
@@ -723,6 +760,64 @@ class ProcessFileTaskReviewIntegrationTests(TestCase):
         self.assertEqual(kwargs["items"][0].embedding, [0.1, 0.2])
         notify_delay.assert_called_once_with("receipt-id")
 
+    @patch("extract_info.tasks.notify_receipt_processed_task.delay")
+    @patch("extract_info.tasks.extraction_review.apply_extraction_result")
+    @patch("extract_info.tasks.extract_info_service.find_nearest_category")
+    @patch("extract_info.tasks.extract_info_service.extract_receipt_text")
+    @patch("extract_info.tasks.receipt_services.update_receipt")
+    def test_process_file_task_assigns_calibrated_confidence_on_pgvector_match(
+        self,
+        update_receipt,
+        extract_receipt_text,
+        find_nearest_category,
+        apply_extraction_result,
+        notify_delay,
+    ):
+        from extract_info.tasks import process_file_task
+
+        ticket = self.ticket(category="other")
+        ticket.items[0].category["confidence"] = 0.40
+        extract_receipt_text.return_value = ticket
+        find_nearest_category.return_value = ("dairy", [0.1, 0.2], 0.08)
+        apply_extraction_result.return_value = self.application_result("completed")
+
+        result = process_file_task.run("receipt-id", "missing.jpg", "image")
+
+        self.assertTrue(result)
+        _, kwargs = apply_extraction_result.call_args
+        self.assertEqual(kwargs["items"][0].category, "dairy")
+        self.assertEqual(kwargs["items"][0].category_confidence, 0.92)
+        self.assertEqual(kwargs["items"][0].embedding, [0.1, 0.2])
+
+    @patch("extract_info.services.receipt_services.get_closest_match_receipt_item")
+    @patch("extract_info.services.generate_embedding", return_value=[0.1, 0.2])
+    def test_find_nearest_category_returns_distance_for_matches_and_none_for_misses(
+        self,
+        generate_embedding,
+        get_closest_match,
+    ):
+        from extract_info.services import find_nearest_category
+
+        get_closest_match.return_value = SimpleNamespace(
+            category="dairy",
+            name="LECHE",
+            distance=0.12,
+        )
+        category, vector, distance = find_nearest_category("LECHE ENTERA")
+        self.assertEqual(category, "dairy")
+        self.assertEqual(vector, [0.1, 0.2])
+        self.assertEqual(distance, 0.12)
+
+        get_closest_match.return_value = SimpleNamespace(
+            category="dairy",
+            name="LECHE",
+            distance=0.50,
+        )
+        category, vector, distance = find_nearest_category("CABLE USB")
+        self.assertIsNone(category)
+        self.assertEqual(vector, [0.1, 0.2])
+        self.assertIsNone(distance)
+
     def test_cleanup_policy_preserves_local_uploads(self):
         from extract_info.tasks import should_cleanup_processed_file
 
@@ -917,11 +1012,183 @@ class InlineDiscountReviewValidationTests(TestCase):
         from receipt.extraction_review import parse_amounts_from_source_text
 
         self.assertEqual(parse_amounts_from_source_text("89.26-A"), [Decimal("-89.26")])
+        self.assertEqual(parse_amounts_from_source_text("89.26 - A"), [Decimal("-89.26")])
         self.assertEqual(parse_amounts_from_source_text("CUPON DE DESCUENTO 89.26-A"), [Decimal("-89.26")])
         self.assertEqual(parse_amounts_from_source_text("45.54-K"), [Decimal("-45.54")])
         self.assertEqual(parse_amounts_from_source_text("118.00-"), [Decimal("-118.00")])
+        self.assertEqual(parse_amounts_from_source_text("2.71 -"), [Decimal("-2.71")])
         self.assertEqual(parse_amounts_from_source_text("-32.00"), [Decimal("-32.00")])
         self.assertEqual(parse_amounts_from_source_text("203.57 A"), [Decimal("203.57")])
+        self.assertEqual(parse_amounts_from_source_text("10.00 - Promo"), [Decimal("10.00")])
+
+    def test_validate_discount_item_allows_unsigned_source_text_but_rejects_wrong_amount(self):
+        from receipt.extraction_review import validate_receipt_extraction
+
+        payload = {
+            "store_name": {"value": "costco", "source_text": "COSTCO", "confidence": 0.99},
+            "total": {"value": 114.31, "source_text": "TOTAL 114.31", "confidence": 0.99},
+            "items": [
+                {
+                    "name": {"value": "MANTEQUILLA", "source_text": "MANTEQUILLA 203.57 A", "confidence": 0.99},
+                    "is_discount": False,
+                    "unit_price": {"value": 203.57, "source_text": "203.57 A", "confidence": 0.95},
+                    "line_total": {"value": 203.57, "source_text": "203.57 A", "confidence": 0.99},
+                    "quantity": {"value": 1, "source_text": "1", "confidence": 0.95},
+                    "category": {"value": "dairy", "source_text": "MANTEQUILLA", "confidence": 0.95},
+                },
+                {
+                    "name": {"value": "CUPON DE DESCUENTO", "source_text": "CUPON DE DESCUENTO", "confidence": 0.99},
+                    "is_discount": True,
+                    "unit_price": None,
+                    "line_total": {"value": -89.26, "source_text": "89.26", "confidence": 0.99},
+                    "quantity": {"value": 1, "source_text": "1", "confidence": 0.95},
+                    "category": {"value": "other", "source_text": "CUPON DE DESCUENTO", "confidence": 1.0},
+                },
+            ],
+        }
+        result = validate_receipt_extraction(payload)
+        self.assertFalse(result.requires_review, msg=f"Unexpected issues: {result.issues}")
+
+        payload["items"][1]["line_total"]["source_text"] = "50.00"
+        mismatch = validate_receipt_extraction(payload)
+        self.assertTrue(any(i["code"] == "source_amount_mismatch" for i in mismatch.issues))
+
+    def test_summary_discounts_populate_scalar_discount_and_skip_rollup_duplicates(self):
+        from extract_info.data_models import DiscountLine
+        from receipt.extraction_review import build_extraction_payload, validate_receipt_extraction
+        from receipt.models import Category
+        from receipt.views import _receipt_field_values
+
+        costco_ticket = Ticket(
+            store_name=TextExtractionField(value="costco", source_text="COSTCO", confidence=0.99),
+            subtotal=AmountExtractionField(value=121.71, source_text="Sub-total 121.71", confidence=0.99),
+            summary_discounts=[
+                DiscountLine(
+                    description=TextExtractionField(value="Descuento", source_text="Descuento", confidence=0.98),
+                    amount=AmountExtractionField(value=2.71, source_text="2.71-", confidence=0.97),
+                )
+            ],
+            total=AmountExtractionField(value=119.0, source_text="Total 119.00", confidence=0.99),
+            items=[
+                Item(
+                    name=TextExtractionField(value="POLLO ROSTIZADO", source_text="555491 POLLO ROSTIZADO", confidence=0.99),
+                    is_discount=False,
+                    unit_price=AmountExtractionField(value=121.71, source_text="121.71 A", confidence=0.98),
+                    line_total=AmountExtractionField(value=121.71, source_text="121.71 A", confidence=0.99),
+                    quantity=QuantityExtractionField(value=1.0, source_text="1", confidence=0.95),
+                    category=CategoryExtractionField(value=Category.MEAT, source_text="POLLO ROSTIZADO", confidence=0.98),
+                )
+            ],
+        )
+
+        payload = build_extraction_payload(costco_ticket)
+        self.assertEqual(payload["discount"]["value"], "2.71")
+        self.assertEqual(payload["discount"]["confidence"], 0.97)
+        self.assertEqual(_receipt_field_values(payload)["discount"], "2.71")
+        validation = validate_receipt_extraction(payload)
+        self.assertFalse(validation.requires_review, msg=f"Unexpected issues: {validation.issues}")
+
+        # Chedraui rollup: inline -118.00 AND matching summary_discounts 118.00 should NOT populate scalar discount
+        chedraui_ticket = Ticket(
+            store_name=TextExtractionField(value="chedraui", source_text="CHEDRAUI", confidence=0.99),
+            summary_discounts=[
+                DiscountLine(
+                    description=TextExtractionField(value="DESCUENTO", source_text="DESCUENTO", confidence=0.95),
+                    amount=AmountExtractionField(value=118.0, source_text="118.00", confidence=0.95),
+                )
+            ],
+            total=AmountExtractionField(value=118.0, source_text="TOTAL 118.00", confidence=0.99),
+            items=[
+                Item(
+                    name=TextExtractionField(value="Cereal Cheerios", source_text="4 Cereal Cheerios 236.00", confidence=0.99),
+                    is_discount=False,
+                    unit_price=AmountExtractionField(value=59.0, source_text="59.00", confidence=0.98),
+                    line_total=AmountExtractionField(value=236.0, source_text="236.00", confidence=0.99),
+                    quantity=QuantityExtractionField(value=4.0, source_text="4", confidence=0.98),
+                    category=CategoryExtractionField(value=Category.GROCERIES, source_text="Cereal", confidence=0.98),
+                ),
+                Item(
+                    name=TextExtractionField(value="4x2 - En Cereales", source_text="4x2 - En Cereales 118.00-", confidence=0.99),
+                    is_discount=True,
+                    unit_price=None,
+                    line_total=AmountExtractionField(value=-118.0, source_text="118.00-", confidence=0.99),
+                    quantity=QuantityExtractionField(value=1.0, source_text="1", confidence=0.95),
+                    category=CategoryExtractionField(value=Category.OTHER, source_text="4x2", confidence=1.0),
+                ),
+            ],
+        )
+        chedraui_payload = build_extraction_payload(chedraui_ticket)
+        self.assertNotIn("discount", chedraui_payload)
+        self.assertEqual(_receipt_field_values(chedraui_payload)["discount"], "")
+
+    def test_misclassified_costco_summary_discount_item_is_promoted_to_global_discount(self):
+        from django.utils import timezone
+        from receipt.extraction_review import apply_extraction_result
+        from receipt.models import Category, Receipt
+
+        receipt = Receipt.objects.create(
+            user_id="costco-discount-promo-user",
+            file_hash="costco-discount-promo-hash",
+            purchase_date=timezone.now(),
+            total_amount=Decimal("0.00"),
+            status="processing",
+        )
+        ticket = SimpleNamespace(
+            store_name={"value": "costco", "source_text": "COSTCO DE MEXICO", "confidence": 0.99},
+            subtotal={"value": 121.71, "source_text": "Sub-total 121.71", "confidence": 0.99},
+            total={"value": 119.00, "source_text": "Total 119.00", "confidence": 0.99},
+            items=[
+                SimpleNamespace(
+                    name={"value": "POLLO ROSTIZADO", "source_text": "555491 POLLO ROSTIZADO", "confidence": 0.99},
+                    is_discount=False,
+                    unit_price={"value": 121.71, "source_text": "121.71 A", "confidence": 0.99},
+                    line_total={"value": 121.71, "source_text": "121.71 A", "confidence": 0.99},
+                    quantity={"value": 1, "source_text": "1", "confidence": 0.99},
+                    category={"value": Category.MEAT, "source_text": "POLLO ROSTIZADO", "confidence": 0.99},
+                ),
+                SimpleNamespace(
+                    name={"value": "Desc. (Descuento)", "source_text": "Descuento", "confidence": 0.95},
+                    is_discount=True,
+                    unit_price=None,
+                    line_total={"value": -2.71, "source_text": "2.71", "confidence": 0.95},
+                    quantity={"value": 1, "source_text": "1", "confidence": 0.95},
+                    category={"value": Category.OTHER, "source_text": "Descuento", "confidence": 1.0},
+                ),
+            ],
+        )
+        items = [
+            ReceiptItemData(
+                name="POLLO ROSTIZADO",
+                unit_price=121.71,
+                line_total=121.71,
+                quantity=Decimal("1.000"),
+                category=Category.MEAT,
+                category_confidence=0.99,
+                is_discount=False,
+            ),
+            ReceiptItemData(
+                name="Desc. (Descuento)",
+                unit_price=None,
+                line_total=-2.71,
+                quantity=Decimal("1.000"),
+                category=Category.OTHER,
+                category_confidence=1.0,
+                is_discount=True,
+            ),
+        ]
+
+        result = apply_extraction_result(str(receipt.receipt_id), ticket, items)
+
+        receipt.refresh_from_db()
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.validation.issues, [])
+        self.assertEqual(result.item_count, 1)
+        self.assertEqual(receipt.discount_amount, Decimal("2.71"))
+        self.assertEqual(receipt.items.count(), 1)
+        self.assertEqual(receipt.items.first().name, "POLLO ROSTIZADO")
+        applied = receipt.extraction_result["applied_payload"]
+        self.assertEqual(len(applied["items"]), 1)
+        self.assertEqual(applied["discount"]["value"], "2.71")
 
     def test_validate_receipt_extraction_accepts_costco_inline_discount_and_reconciles_sum(self):
         from receipt.extraction_review import validate_receipt_extraction

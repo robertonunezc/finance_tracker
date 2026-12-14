@@ -35,7 +35,7 @@ class Item(BaseModel):
     )
     is_discount: bool = Field(
         default=False,
-        description="True if this row is a discount/promo deduction printed inside the product list (with a leading or trailing minus sign, e.g. '118.00-' or '-32.00'); False for regular purchased products.",
+        description="True if this row is a discount/promo deduction printed inside the product table (above Sub-total/totals divider, with a leading or trailing minus sign, e.g. '118.00-' or '-32.00'); False for regular purchased products. Never use for bottom summary discount lines printed below Sub-total.",
     )
     unit_price: Optional[AmountExtractionField] = Field(
         default=None,
@@ -57,7 +57,7 @@ class DiscountLine(BaseModel):
         description="Raw label of the discount or coupon line printed in the bottom totals/summary section"
     )
     amount: AmountExtractionField = Field(
-        description="Discount amount as a positive number (e.g., 644.45 for 'DESCUENTO 644.45' or '-644.45')"
+        description="Discount amount as a positive number (e.g., 644.45 for 'DESCUENTO 644.45' or '-644.45', 2.71 for 'Descuento 2.71-')"
     )
 
 
@@ -79,7 +79,7 @@ class Ticket(BaseModel):
     )
     summary_discounts: List[DiscountLine] = Field(
         default_factory=list,
-        description="Discount or coupon lines printed in the BOTTOM totals/payment summary section (e.g., 'DESCUENTO 644.45', 'DESCUENTO $ 179.00'). Exclude informational 'USTED AHORRO' total-savings messages.",
+        description="Discount or coupon lines printed in the BOTTOM totals/payment summary section below Sub-total (e.g., 'DESCUENTO 644.45', 'DESCUENTO $ 179.00', 'Descuento 2.71-'). Never duplicate these as rows in items. Exclude informational 'USTED AHORRO' total-savings messages.",
     )
     total: Optional[AmountExtractionField] = Field(
         default=None,

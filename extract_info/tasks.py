@@ -76,11 +76,19 @@ def process_file_task(self, receipt_id: str, file_path: str, file_type: str = "i
                     category = Category.OTHER
                 else:
                     try:
-                        matched_category, vector_data = extract_info_service.find_nearest_category(item_name_string=item_name)
+                        nearest_result = extract_info_service.find_nearest_category(item_name_string=item_name)
+                        if len(nearest_result) == 3:
+                            matched_category, vector_data, match_distance = nearest_result
+                        else:
+                            matched_category, vector_data = nearest_result
+                            match_distance = None
                         matched_category = extract_info_service.normalize_category_key(matched_category)
                         if matched_category and matched_category != Category.OTHER:
                             category = matched_category
-                            category_confidence = None
+                            if match_distance is not None:
+                                category_confidence = max(0.0, min(1.0, round(1.0 - float(match_distance), 4)))
+                            else:
+                                category_confidence = None
                         elif extracted_category and extracted_category != Category.OTHER:
                             category = extracted_category
                         else:

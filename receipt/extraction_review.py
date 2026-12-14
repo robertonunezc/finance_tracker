@@ -18,6 +18,11 @@ DERIVED_TOTAL_CONFIDENCE = 0.50
 ITEM_TOTAL_TOLERANCE = Decimal("1.00")
 ITEM_LINE_MATH_TOLERANCE = Decimal("0.05")
 OPTIONAL_CONFIDENCE_PATHS = {"subtotal", "discount"}
+_GENERIC_SUMMARY_DISCOUNT_RE = re.compile(
+    r"^(?:desc\.?|descuento(?:s)?|discount(?:s)?)"
+    r"(?:\s*(?:global|total|general|\(\s*(?:desc\.?|descuento(?:s)?|discount(?:s)?)\s*\)))*$",
+    re.IGNORECASE,
+)
 logger = logging.getLogger(__name__)
 
 
@@ -27,8 +32,24 @@ class ValidationResult:
     issues: list[dict[str, Any]]
 
     @property
+    def blocking_issues(self) -> list[dict[str, Any]]:
+        return [issue for issue in self.issues if is_blocking_issue(issue)]
+
+    @property
+    def warning_issues(self) -> list[dict[str, Any]]:
+        return [issue for issue in self.issues if not is_blocking_issue(issue)]
+
+    @property
     def requires_review(self) -> bool:
-        return any(issue.get("severity") == "blocking" for issue in self.issues)
+        return bool(self.blocking_issues)
+
+
+def is_blocking_issue(issue: Mapping[str, Any]) -> bool:
+    return issue.get("severity", "blocking") == "blocking"
+
+
+def category_needs_review(confidence: float | None) -> bool:
+    return confidence is not None and confidence < CONFIDENCE_THRESHOLD
 
 
 @dataclass(frozen=True)
@@ -52,11 +73,11 @@ def parse_amounts_from_source_text(source_text: str) -> list[Decimal]:
 
     amounts = []
     # Matches standard amounts ("$1,249.00", "-32.00") as well as Mexican receipt
-    # trailing-minus discount formats ("118.00-", "89.26-A", "45.54-K").
+    # trailing-minus discount formats ("118.00-", "2.71 -", "89.26-A", "45.54-K").
     amount_pattern = (
         r"(?<![\w.])(-?)\$?\s*"
         r"((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)"
-        r"(?:(-)(?![\d])(?:\s*[A-Za-z](?![A-Za-z0-9]))?|(?![\w.]))"
+        r"(?:(-(?![\d])|\s+-(?=\s*(?:[A-Za-z](?![A-Za-z0-9])|$)))(?:\s*[A-Za-z](?![A-Za-z0-9]))?|(?![\w.]))"
     )
     for leading_minus, raw_number, trailing_minus in re.findall(amount_pattern, source_text):
         normalized = raw_number.replace(",", "").replace(" ", "")
@@ -74,6 +95,7 @@ def validate_receipt_extraction(payload: Mapping[str, Any]) -> ValidationResult:
         _json_safe(payload),
         derive_single_quantity_unit_price=True,
     )
+    _normalize_payload_discounts(payload)
     _fill_missing_total_from_items(payload)
     issues: list[dict[str, Any]] = []
     confidences: list[float] = []
@@ -85,14 +107,20 @@ def validate_receipt_extraction(payload: Mapping[str, Any]) -> ValidationResult:
 
     for index, item in enumerate(payload.get("items") or []):
         _validate_required_item_fields(index, item, issues)
-        _validate_source_amount(f"items[{index}].line_total", item.get("line_total"), issues)
+        _validate_source_amount(
+            f"items[{index}].line_total",
+            item.get("line_total"),
+            issues,
+            allow_unsigned_match=_item_is_discount(item),
+        )
         _validate_item_unit_price(index, item, issues)
         _validate_item_line_total_math(index, item, issues)
 
     _validate_item_sum(payload, issues)
 
     overall_confidence = min(confidences) if confidences else 0.0
-    if issues:
+    blocking_issues = [issue for issue in issues if is_blocking_issue(issue)]
+    if blocking_issues:
         overall_confidence = min(overall_confidence, CONFIDENCE_THRESHOLD - 0.01)
     if _has_derived_total_issue(issues):
         overall_confidence = min(overall_confidence, DERIVED_TOTAL_CONFIDENCE)
@@ -108,6 +136,7 @@ def build_extraction_payload(
     *,
     derive_single_quantity_unit_price: bool = False,
     derive_missing_total_from_items: bool = False,
+    normalize_discounts: bool = True,
 ) -> dict[str, Any]:
     if isinstance(ticket, Mapping):
         payload = _normalize_payload_item_amounts(_json_safe(ticket))
@@ -163,6 +192,8 @@ def build_extraction_payload(
         payload,
         derive_single_quantity_unit_price=derive_single_quantity_unit_price,
     )
+    if normalize_discounts:
+        _normalize_payload_discounts(payload, items)
     if derive_missing_total_from_items:
         _fill_missing_total_from_items(payload)
     return payload
@@ -173,12 +204,14 @@ def apply_extraction_result(
     ticket: Any,
     items: list[ReceiptItemData] | None,
 ) -> ExtractionApplicationResult:
-    raw_payload = build_extraction_payload(ticket)
+    raw_payload = build_extraction_payload(ticket, normalize_discounts=False)
+    filtered_items = list(items) if items is not None else None
     payload = build_extraction_payload(
         raw_payload,
-        items,
+        filtered_items,
         derive_single_quantity_unit_price=True,
         derive_missing_total_from_items=True,
+        normalize_discounts=True,
     )
     try:
         validation = validate_receipt_extraction(payload)
@@ -202,7 +235,7 @@ def apply_extraction_result(
     with transaction.atomic():
         receipt = Receipt.objects.select_for_update().get(receipt_id=receipt_id)
         _save_receipt_values(receipt, raw_payload, payload, status, validation)
-        _replace_receipt_items(receipt, payload, items)
+        _replace_receipt_items(receipt, payload, filtered_items)
 
         if validation.requires_review:
             ReceiptExtractionReview.objects.update_or_create(
@@ -222,7 +255,7 @@ def apply_extraction_result(
     return ExtractionApplicationResult(
         status=status,
         total_amount=total_amount,
-        item_count=len(items or payload.get("items") or []),
+        item_count=len(filtered_items if filtered_items is not None else (payload.get("items") or [])),
         validation=validation,
     )
 
@@ -241,6 +274,28 @@ def approve_review(
 
 def field_value(field: Any) -> Any:
     return _field_raw_value(field)
+
+
+def payload_discount_value(payload: Mapping[str, Any]) -> Decimal | None:
+    discount = _field_decimal(payload.get("discount"))
+    if discount is not None:
+        return discount
+    summary_total = _summary_discounts_total(payload)
+    if summary_total <= Decimal("0.00"):
+        return None
+    inline_discounts = Decimal("0.00")
+    for item in payload.get("items") or []:
+        if not isinstance(item, Mapping):
+            continue
+        line_total = _field_decimal(item.get("line_total"))
+        if line_total is not None and (_item_is_discount(item) or line_total < Decimal("0.00")):
+            inline_discounts += abs(line_total)
+    if (
+        inline_discounts > Decimal("0.00")
+        and abs(summary_total - inline_discounts) <= ITEM_LINE_MATH_TOLERANCE
+    ):
+        return None
+    return summary_total
 
 
 def _normalize_payload_item_amounts(
@@ -384,11 +439,17 @@ def _collect_confidence_issues(
     issues: list[dict[str, Any]],
     confidences: list[float],
 ) -> None:
-    for field_name in ("store_name", "total", "subtotal", "discount"):
+    for field_name in ("total", "subtotal", "discount"):
         _collect_field_confidence(field_name, payload.get(field_name), issues, confidences)
+    _collect_non_blocking_field_confidence(
+        "store_name",
+        payload.get("store_name"),
+        issues,
+        field_label="Store name",
+    )
 
     for index, item in enumerate(payload.get("items") or []):
-        for field_name in ("name", "unit_price", "line_total", "quantity", "category"):
+        for field_name in ("unit_price", "line_total", "quantity"):
             if field_name == "unit_price" and _field_is_blank(item.get(field_name)):
                 continue
             _collect_field_confidence(
@@ -397,6 +458,62 @@ def _collect_confidence_issues(
                 issues,
                 confidences,
             )
+        _collect_non_blocking_field_confidence(
+            f"items[{index}].name",
+            item.get("name"),
+            issues,
+            field_label="Item name",
+        )
+        _collect_non_blocking_field_confidence(
+            f"items[{index}].category",
+            item.get("category"),
+            issues,
+            field_label="Item category",
+        )
+
+
+def _collect_non_blocking_field_confidence(
+    path: str,
+    field: Any,
+    issues: list[dict[str, Any]],
+    *,
+    field_label: str,
+) -> None:
+    if not isinstance(field, Mapping):
+        issues.append(_issue(
+            path=path,
+            code="missing_confidence",
+            severity="warning",
+            message=f"{field_label} confidence metadata is missing.",
+            extracted_value=_field_raw_value(field),
+            source_text=_field_source(field),
+        ))
+        return
+
+    confidence = field.get("confidence")
+    if confidence is None:
+        issues.append(_issue(
+            path=path,
+            code="missing_confidence",
+            severity="warning",
+            message=f"{field_label} confidence metadata is missing.",
+            extracted_value=_field_raw_value(field),
+            source_text=_field_source(field),
+        ))
+        return
+
+    confidence_value = _clamp_confidence(confidence)
+    if confidence_value < CONFIDENCE_THRESHOLD:
+        issue = _issue(
+            path=path,
+            code="low_confidence",
+            severity="warning",
+            message=f"{field_label} confidence is below the review threshold.",
+            extracted_value=_field_raw_value(field),
+            source_text=_field_source(field),
+        )
+        issue["details"] = {"confidence": round(confidence_value, 4)}
+        issues.append(issue)
 
 
 def _collect_field_confidence(
@@ -454,7 +571,13 @@ def _add_missing_confidence_issue(
     ))
 
 
-def _validate_source_amount(path: str, field: Any, issues: list[dict[str, Any]]) -> None:
+def _validate_source_amount(
+    path: str,
+    field: Any,
+    issues: list[dict[str, Any]],
+    *,
+    allow_unsigned_match: bool = False,
+) -> None:
     extracted_amount = _field_decimal(field)
     if extracted_amount is None:
         return
@@ -475,7 +598,11 @@ def _validate_source_amount(path: str, field: Any, issues: list[dict[str, Any]])
         ))
         return
 
-    if extracted_amount not in source_amounts:
+    matched = extracted_amount in source_amounts
+    if not matched and allow_unsigned_match:
+        matched = abs(extracted_amount) in {abs(amount) for amount in source_amounts}
+
+    if not matched:
         issues.append(_issue(
             path=path,
             code="source_amount_mismatch",
@@ -577,6 +704,157 @@ def _item_is_discount(item: Mapping[str, Any]) -> bool:
     if isinstance(value, str):
         return value.strip().lower() in {"1", "true", "yes", "on"}
     return bool(value)
+
+
+def _is_generic_summary_discount_name(name: str) -> bool:
+    cleaned = re.sub(r"\s+", " ", (name or "").strip())
+    if not cleaned:
+        return False
+    return bool(_GENERIC_SUMMARY_DISCOUNT_RE.match(cleaned))
+
+
+def _normalize_payload_discounts(
+    payload: MutableMapping[str, Any],
+    items: list[ReceiptItemData] | None = None,
+) -> None:
+    _promote_summary_discount_items(payload, items)
+    _sync_summary_discounts_to_discount(payload)
+
+
+def _promote_summary_discount_items(
+    payload: MutableMapping[str, Any],
+    items: list[ReceiptItemData] | None = None,
+) -> None:
+    if _summary_discounts_total(payload) > Decimal("0.00"):
+        return
+
+    payload_items = payload.get("items")
+    if not isinstance(payload_items, list) or len(payload_items) < 2:
+        return
+
+    subtotal = _field_decimal(payload.get("subtotal"))
+    total = _field_decimal(payload.get("total"))
+    if (
+        subtotal is None
+        or total is None
+        or subtotal <= Decimal("0.00")
+        or total <= Decimal("0.00")
+        or subtotal <= total
+    ):
+        return
+
+    candidate_idx = len(payload_items) - 1
+    candidate = payload_items[candidate_idx]
+    if not isinstance(candidate, Mapping):
+        return
+
+    candidate_amount = _field_decimal(candidate.get("line_total"))
+    if candidate_amount is None or candidate_amount == Decimal("0.00"):
+        return
+    if not (_item_is_discount(candidate) or candidate_amount < Decimal("0.00")):
+        return
+
+    candidate_name = str(_field_raw_value(candidate.get("name")) or "")
+    if not _is_generic_summary_discount_name(candidate_name):
+        return
+
+    positive_sum = Decimal("0.00")
+    other_inline_discounts = Decimal("0.00")
+    for item in payload_items[:candidate_idx]:
+        if not isinstance(item, Mapping):
+            continue
+        line_total = _field_decimal(item.get("line_total"))
+        if line_total is None or line_total == Decimal("0.00"):
+            continue
+        if _item_is_discount(item) or line_total < Decimal("0.00"):
+            other_inline_discounts += abs(line_total)
+        else:
+            positive_sum += line_total
+
+    if positive_sum <= Decimal("0.00"):
+        return
+
+    if abs((positive_sum - other_inline_discounts) - subtotal) > ITEM_LINE_MATH_TOLERANCE:
+        return
+
+    discount_value = abs(candidate_amount).quantize(Decimal("0.01"))
+    if abs((subtotal - discount_value) - total) > ITEM_LINE_MATH_TOLERANCE:
+        return
+
+    payload_items.pop(candidate_idx)
+    if items is not None and candidate_idx < len(items):
+        items.pop(candidate_idx)
+
+    line_total_field = candidate.get("line_total")
+    confidence = (
+        _clamp_confidence(line_total_field.get("confidence"))
+        if isinstance(line_total_field, Mapping) and line_total_field.get("confidence") is not None
+        else 1.0
+    )
+    summary_discounts = payload.get("summary_discounts")
+    if not isinstance(summary_discounts, list):
+        summary_discounts = []
+        payload["summary_discounts"] = summary_discounts
+    summary_discounts.append(
+        {
+            "description": _coerce_field(candidate.get("name")),
+            "amount": {
+                "value": str(discount_value),
+                "source_text": _field_source(line_total_field) or _field_source(candidate.get("name")),
+                "confidence": confidence,
+            },
+        }
+    )
+
+
+def _sync_summary_discounts_to_discount(payload: MutableMapping[str, Any]) -> None:
+    if _field_decimal(payload.get("discount")) is not None:
+        return
+
+    summary_discounts = payload.get("summary_discounts") or payload.get("ticket_discounts") or []
+    if not summary_discounts:
+        return
+
+    summary_total = Decimal("0.00")
+    sources: list[str] = []
+    confidences: list[float] = []
+    for entry in summary_discounts:
+        if not isinstance(entry, Mapping):
+            continue
+        amount_field = entry.get("amount")
+        amount = _field_decimal(amount_field)
+        if amount is None or amount == Decimal("0.00"):
+            continue
+        summary_total += abs(amount)
+        source_text = _field_source(amount_field) or _field_source(entry.get("description"))
+        if source_text:
+            sources.append(source_text)
+        if isinstance(amount_field, Mapping) and amount_field.get("confidence") is not None:
+            confidences.append(_clamp_confidence(amount_field.get("confidence")))
+
+    summary_total = summary_total.quantize(Decimal("0.01"))
+    if summary_total <= Decimal("0.00"):
+        return
+
+    inline_discounts = Decimal("0.00")
+    for item in payload.get("items") or []:
+        if not isinstance(item, Mapping):
+            continue
+        line_total = _field_decimal(item.get("line_total"))
+        if line_total is not None and (_item_is_discount(item) or line_total < Decimal("0.00")):
+            inline_discounts += abs(line_total)
+
+    if (
+        inline_discounts > Decimal("0.00")
+        and abs(summary_total - inline_discounts) <= ITEM_LINE_MATH_TOLERANCE
+    ):
+        return
+
+    payload["discount"] = {
+        "value": str(summary_total),
+        "source_text": " | ".join(sources),
+        "confidence": min(confidences) if confidences else 1.0,
+    }
 
 
 def _summary_discounts_total(payload: Mapping[str, Any]) -> Decimal:
@@ -801,11 +1079,12 @@ def _issue(
     message: str,
     extracted_value: Any,
     source_text: str,
+    severity: str = "blocking",
 ) -> dict[str, Any]:
     return {
         "path": path,
         "code": code,
-        "severity": "blocking",
+        "severity": severity,
         "message": message,
         "extracted_value": "" if extracted_value is None else str(extracted_value),
         "source_text": source_text,
@@ -854,13 +1133,16 @@ def _replace_receipt_items(
     item_embedding_fn: Callable[[str], list[float]] | None = None,
 ) -> None:
     receipt.items.all().delete()
+    payload_items = payload.get("items") or []
     if items is None:
         items = [
             _payload_item_to_dataclass(item, item_embedding_fn=item_embedding_fn)
-            for item in payload.get("items") or []
+            for item in payload_items
         ]
 
-    for item in items:
+    for index, item in enumerate(items):
+        payload_item = payload_items[index] if index < len(payload_items) else None
+        category_confidence = _item_category_confidence_for_storage(item, payload_item)
         ReceiptItem.objects.create(
             receipt=receipt,
             name=item.name,
@@ -868,6 +1150,7 @@ def _replace_receipt_items(
             line_total=item.line_total,
             quantity=_positive_quantity_value(item.quantity) or Decimal("1.000"),
             category=item.category or Category.OTHER,
+            category_confidence=category_confidence,
             embedding=item.embedding,
         )
 
@@ -887,8 +1170,30 @@ def _payload_item_to_dataclass(
         line_total=float(line_total),
         quantity=quantity,
         category=str(_field_raw_value(item.get("category")) or Category.OTHER),
+        category_confidence=_field_confidence_or_none(item.get("category")),
         embedding=embedding,
     )
+
+
+def _item_category_confidence_for_storage(
+    item: ReceiptItemData,
+    payload_item: Mapping[str, Any] | None,
+) -> float | None:
+    if item.category_confidence is not None:
+        return _clamp_confidence(item.category_confidence)
+    if isinstance(payload_item, Mapping):
+        return _field_confidence_or_none(payload_item.get("category"))
+    return None
+
+
+def _field_confidence_or_none(field: Any) -> float | None:
+    if isinstance(field, Mapping):
+        value = field.get("confidence")
+    else:
+        value = getattr(field, "confidence", None)
+    if value is None:
+        return None
+    return _clamp_confidence(value)
 
 
 def _payload_item_unit_price(item: Mapping[str, Any], line_total: Decimal, quantity: Decimal) -> Decimal | None:
