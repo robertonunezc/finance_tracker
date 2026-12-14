@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import time
 from typing import Any, List, Literal, Optional, Sequence
 
 from dotenv import load_dotenv
@@ -46,6 +47,53 @@ DEFAULT_EXTRACTION_TIERS: tuple[ExtractionModelTier, ...] = (
 )
 
 DEFAULT_EXTRACTION_FALLBACK = ExtractionFallbackConfig()
+
+# Estimated USD per 1M tokens: (input_per_1m, output_per_1m).
+# Used for observability/cost-comparison logs; returns None for unlisted models.
+MODEL_PRICING_PER_1M_TOKENS: dict[str, tuple[float, float]] = {
+    "gpt-4o-mini": (0.15, 0.60),
+    "gpt-4.1-mini": (0.40, 1.60),
+    "gpt-4o": (2.50, 10.00),
+    "gpt-5.2": (1.75, 14.00),
+    "gpt-6-luna": (2.50, 15.00),
+}
+
+
+def _extract_response_usage(response: Any) -> dict[str, int | None]:
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return {
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "total_tokens": None,
+            "cached_tokens": None,
+        }
+    prompt_tokens = getattr(usage, "prompt_tokens", None)
+    completion_tokens = getattr(usage, "completion_tokens", None)
+    total_tokens = getattr(usage, "total_tokens", None)
+    details = getattr(usage, "prompt_tokens_details", None)
+    cached_tokens = getattr(details, "cached_tokens", None) if details is not None else None
+    return {
+        "prompt_tokens": int(prompt_tokens) if prompt_tokens is not None else None,
+        "completion_tokens": int(completion_tokens) if completion_tokens is not None else None,
+        "total_tokens": int(total_tokens) if total_tokens is not None else None,
+        "cached_tokens": int(cached_tokens) if cached_tokens is not None else None,
+    }
+
+
+def estimate_call_cost_usd(
+    model: str,
+    prompt_tokens: int | None,
+    completion_tokens: int | None,
+) -> float | None:
+    if prompt_tokens is None or completion_tokens is None:
+        return None
+    pricing = MODEL_PRICING_PER_1M_TOKENS.get(model)
+    if pricing is None:
+        return None
+    input_rate, output_rate = pricing
+    cost = (prompt_tokens / 1_000_000.0) * input_rate + (completion_tokens / 1_000_000.0) * output_rate
+    return round(cost, 6)
 
 
 def parse_extraction_tiers(specs: Sequence[str]) -> tuple[ExtractionModelTier, ...]:
@@ -180,7 +228,25 @@ def _attach_extraction_metadata(
     attempts: int,
     escalations: list[dict[str, Any]],
     used_fallback: bool,
+    attempt_history: list[dict[str, Any]],
+    total_latency_seconds: float,
 ) -> Ticket:
+    prompt_tokens = sum(
+        a["prompt_tokens"] for a in attempt_history if a.get("prompt_tokens") is not None
+    )
+    completion_tokens = sum(
+        a["completion_tokens"] for a in attempt_history if a.get("completion_tokens") is not None
+    )
+    total_tokens = sum(
+        a["total_tokens"] for a in attempt_history if a.get("total_tokens") is not None
+    )
+    cached_tokens = sum(
+        a["cached_tokens"] for a in attempt_history if a.get("cached_tokens") is not None
+    )
+    has_usage = any(a.get("total_tokens") is not None for a in attempt_history)
+    costs = [a["estimated_cost_usd"] for a in attempt_history if a.get("estimated_cost_usd") is not None]
+    estimated_cost_usd = round(sum(costs), 6) if costs else None
+
     if hasattr(ticket, "_extraction_metadata"):
         ticket._extraction_metadata = {
             "resolved_model": resolved_model,
@@ -189,8 +255,55 @@ def _attach_extraction_metadata(
             "escalated": resolved_tier > 1,
             "escalations": list(escalations),
             "used_fallback": used_fallback,
+            "total_latency_seconds": round(total_latency_seconds, 2),
+            "prompt_tokens": prompt_tokens if has_usage else None,
+            "completion_tokens": completion_tokens if has_usage else None,
+            "total_tokens": total_tokens if has_usage else None,
+            "cached_tokens": cached_tokens if has_usage else None,
+            "estimated_cost_usd": estimated_cost_usd,
+            "attempt_history": list(attempt_history),
         }
     return ticket
+
+
+def _log_extraction_summary(ticket: Ticket, *, total_tiers: int) -> None:
+    meta = getattr(ticket, "extraction_metadata", None) or {}
+    items = getattr(ticket, "items", None) or []
+    total_field = getattr(ticket, "total", None)
+    total_val = getattr(total_field, "value", None) if total_field is not None else None
+    min_conf = _min_ticket_confidence(ticket)
+    history_str = ", ".join(
+        f"{a['model']}:{a['outcome']}({a['latency_seconds']:.2f}s)"
+        for a in meta.get("attempt_history") or []
+    )
+    tokens_str = (
+        f"{meta['total_tokens']} (in={meta['prompt_tokens']}, out={meta['completion_tokens']})"
+        if meta.get("total_tokens") is not None
+        else "N/A"
+    )
+    cost_str = (
+        f"${meta['estimated_cost_usd']:.6f}"
+        if meta.get("estimated_cost_usd") is not None
+        else "N/A"
+    )
+    logger.info(
+        "Ticket extraction complete | model=%s (tier %s/%s) | attempts=%s | escalated=%s | "
+        "fallback=%s | items=%s | total=%s | min_conf=%s | tokens=%s | est_cost=%s | "
+        "latency=%.2fs | history=[%s]",
+        meta.get("resolved_model"),
+        meta.get("resolved_tier"),
+        total_tiers,
+        meta.get("attempts"),
+        meta.get("escalated"),
+        meta.get("used_fallback"),
+        len(items),
+        total_val,
+        f"{min_conf:.2f}" if min_conf is not None else "N/A",
+        tokens_str,
+        cost_str,
+        meta.get("total_latency_seconds") or 0.0,
+        history_str,
+    )
 
 
 def extract_ticket_from_messages(
@@ -214,13 +327,25 @@ def extract_ticket_from_messages(
     request_messages = messages
     total_attempts = 0
     escalations: list[dict[str, Any]] = []
+    attempt_history: list[dict[str, Any]] = []
     last_exc: ValidationError | json.JSONDecodeError | None = None
     last_unvalidated_candidate: Ticket | None = None
+    overall_start = time.perf_counter()
 
     for tier_idx, tier in enumerate(resolved_tiers, start=1):
         has_next_tier = tier_idx < len(resolved_tiers)
         for attempt in range(1, tier.max_attempts + 1):
             total_attempts += 1
+            attempt_start = time.perf_counter()
+            logger.info(
+                "Ticket extraction attempt %s | tier=%s/%s | model=%s | tier_attempt=%s/%s",
+                total_attempts,
+                tier_idx,
+                len(resolved_tiers),
+                tier.model,
+                attempt,
+                tier.max_attempts,
+            )
             try:
                 response = client.chat.completions.parse(
                     model=tier.model,
@@ -228,8 +353,29 @@ def extract_ticket_from_messages(
                     messages=request_messages,
                     response_format=Ticket,
                 )
+                usage = _extract_response_usage(response)
+                est_cost = estimate_call_cost_usd(
+                    tier.model,
+                    usage["prompt_tokens"],
+                    usage["completion_tokens"],
+                )
                 ticket = _parsed_ticket_from_response(response)
             except (ValidationError, json.JSONDecodeError) as exc:
+                attempt_elapsed = round(time.perf_counter() - attempt_start, 2)
+                attempt_history.append(
+                    {
+                        "tier": tier_idx,
+                        "model": tier.model,
+                        "attempt": attempt,
+                        "outcome": "validation_error",
+                        "latency_seconds": attempt_elapsed,
+                        "prompt_tokens": None,
+                        "completion_tokens": None,
+                        "total_tokens": None,
+                        "cached_tokens": None,
+                        "estimated_cost_usd": None,
+                    }
+                )
                 last_exc = exc
                 candidate = _try_build_unvalidated_ticket(exc)
                 if candidate is not None:
@@ -238,20 +384,22 @@ def extract_ticket_from_messages(
 
                 if attempt < tier.max_attempts:
                     logger.warning(
-                        "Ticket extraction validation failed on model=%s attempt %s/%s; "
+                        "Ticket extraction validation failed on model=%s attempt %s/%s (%.2fs); "
                         "retrying with repair instruction: %s",
                         tier.model,
                         attempt,
                         tier.max_attempts,
+                        attempt_elapsed,
                         exc,
                     )
                 elif has_next_tier:
                     next_model = resolved_tiers[tier_idx].model
                     logger.warning(
-                        "Ticket extraction validation failed on model=%s after %s attempt(s); "
+                        "Ticket extraction validation failed on model=%s after %s attempt(s) (%.2fs); "
                         "escalating to %s: %s",
                         tier.model,
                         tier.max_attempts,
+                        attempt_elapsed,
                         next_model,
                         exc,
                     )
@@ -264,11 +412,27 @@ def extract_ticket_from_messages(
                     )
                 continue
 
+            attempt_elapsed = round(time.perf_counter() - attempt_start, 2)
+
             if has_next_tier and fallback_cfg.escalate_on_empty_items and not getattr(ticket, "items", None):
                 next_model = resolved_tiers[tier_idx].model
+                attempt_history.append(
+                    {
+                        "tier": tier_idx,
+                        "model": tier.model,
+                        "attempt": attempt,
+                        "outcome": "empty_items",
+                        "latency_seconds": attempt_elapsed,
+                        **usage,
+                        "estimated_cost_usd": est_cost,
+                    }
+                )
                 logger.warning(
-                    "Ticket extraction returned 0 items on model=%s; escalating to %s",
+                    "Ticket extraction returned 0 items on model=%s (%.2fs, tokens=%s, est_cost=%s); escalating to %s",
                     tier.model,
+                    attempt_elapsed,
+                    usage["total_tokens"],
+                    f"${est_cost:.6f}" if est_cost is not None else "N/A",
                     next_model,
                 )
                 last_unvalidated_candidate = ticket
@@ -286,11 +450,25 @@ def extract_ticket_from_messages(
                 min_conf = _min_ticket_confidence(ticket)
                 if min_conf is not None and min_conf < fallback_cfg.min_confidence:
                     next_model = resolved_tiers[tier_idx].model
+                    attempt_history.append(
+                        {
+                            "tier": tier_idx,
+                            "model": tier.model,
+                            "attempt": attempt,
+                            "outcome": f"low_confidence:{min_conf:.2f}",
+                            "latency_seconds": attempt_elapsed,
+                            **usage,
+                            "estimated_cost_usd": est_cost,
+                        }
+                    )
                     logger.warning(
-                        "Ticket extraction low confidence (%.2f < %.2f) on model=%s; escalating to %s",
+                        "Ticket extraction low confidence (%.2f < %.2f) on model=%s (%.2fs, tokens=%s, est_cost=%s); escalating to %s",
                         min_conf,
                         fallback_cfg.min_confidence,
                         tier.model,
+                        attempt_elapsed,
+                        usage["total_tokens"],
+                        f"${est_cost:.6f}" if est_cost is not None else "N/A",
                         next_model,
                     )
                     last_unvalidated_candidate = ticket
@@ -304,14 +482,29 @@ def extract_ticket_from_messages(
                     request_messages = messages
                     break
 
-            return _attach_extraction_metadata(
+            attempt_history.append(
+                {
+                    "tier": tier_idx,
+                    "model": tier.model,
+                    "attempt": attempt,
+                    "outcome": "ok",
+                    "latency_seconds": attempt_elapsed,
+                    **usage,
+                    "estimated_cost_usd": est_cost,
+                }
+            )
+            result_ticket = _attach_extraction_metadata(
                 ticket,
                 resolved_model=tier.model,
                 resolved_tier=tier_idx,
                 attempts=total_attempts,
                 escalations=escalations,
                 used_fallback=False,
+                attempt_history=attempt_history,
+                total_latency_seconds=time.perf_counter() - overall_start,
             )
+            _log_extraction_summary(result_ticket, total_tiers=len(resolved_tiers))
+            return result_ticket
 
     if fallback_cfg.on_exhausted == "return_unvalidated" and last_unvalidated_candidate is not None:
         logger.warning(
@@ -319,20 +512,25 @@ def extract_ticket_from_messages(
             "returning unvalidated fallback ticket for manual review.",
             total_attempts,
         )
-        return _attach_extraction_metadata(
+        fallback_ticket = _attach_extraction_metadata(
             last_unvalidated_candidate,
             resolved_model=resolved_tiers[-1].model,
             resolved_tier=len(resolved_tiers),
             attempts=total_attempts,
             escalations=escalations,
             used_fallback=True,
+            attempt_history=attempt_history,
+            total_latency_seconds=time.perf_counter() - overall_start,
         )
+        _log_extraction_summary(fallback_ticket, total_tiers=len(resolved_tiers))
+        return fallback_ticket
 
     if last_exc is not None:
         logger.error(
-            "Ticket extraction validation failed across all %s tier(s) (%s total attempts): %s",
+            "Ticket extraction validation failed across all %s tier(s) (%s total attempts, %.2fs): %s",
             len(resolved_tiers),
             total_attempts,
+            time.perf_counter() - overall_start,
             last_exc,
         )
         raise last_exc
@@ -429,8 +627,7 @@ def extract_receipt_text(
 
         if getattr(parsed_ticket, "store_name", None) and parsed_ticket.store_name.value:
             parsed_ticket.store_name.value = normalize_store_name(parsed_ticket.store_name.value)
-        print(f"Extracted {parsed_ticket} items from receipt")
-        logger.info(f"GPT extraction successful")
+        logger.info("GPT extraction successful for %s", image_path)
         return parsed_ticket
     except (ValidationError, json.JSONDecodeError) as e:
         logger.error(f"Validation or parsing error: {e}")

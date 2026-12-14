@@ -428,6 +428,50 @@ class TicketExtractionRetryTests(TestCase):
         self.assertEqual(result.extraction_metadata["escalations"][0]["reason"], "low_confidence:0.55")
 
     @patch("extract_info.services.client.chat.completions.parse")
+    def test_extraction_logs_and_tracks_tokens_cost_and_attempt_history(self, parse):
+        from extract_info.services import (
+            ExtractionModelTier,
+            extract_ticket_from_messages,
+        )
+
+        parsed_ticket = self.ticket()
+        response_with_usage = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(parsed=parsed_ticket, refusal=None)
+                )
+            ],
+            usage=SimpleNamespace(
+                prompt_tokens=2000,
+                completion_tokens=500,
+                total_tokens=2500,
+                prompt_tokens_details=SimpleNamespace(cached_tokens=100),
+            ),
+        )
+        parse.return_value = response_with_usage
+
+        with self.assertLogs("extract_info.services", level="INFO") as cm:
+            result = extract_ticket_from_messages(
+                [{"role": "user", "content": [{"type": "text", "text": "extract"}]}],
+                tiers=(ExtractionModelTier("gpt-4o-mini", max_attempts=1),),
+            )
+
+        meta = result.extraction_metadata
+        self.assertEqual(meta["prompt_tokens"], 2000)
+        self.assertEqual(meta["completion_tokens"], 500)
+        self.assertEqual(meta["total_tokens"], 2500)
+        self.assertEqual(meta["cached_tokens"], 100)
+        # gpt-4o-mini: 2000/1M * 0.15 + 500/1M * 0.60 = 0.0003 + 0.0003 = 0.0006
+        self.assertAlmostEqual(meta["estimated_cost_usd"], 0.0006, places=6)
+        self.assertEqual(len(meta["attempt_history"]), 1)
+        self.assertEqual(meta["attempt_history"][0]["outcome"], "ok")
+        joined_logs = "\n".join(cm.output)
+        self.assertIn("Ticket extraction attempt 1 | tier=1/1 | model=gpt-4o-mini", joined_logs)
+        self.assertIn("Ticket extraction complete | model=gpt-4o-mini", joined_logs)
+        self.assertIn("tokens=2500 (in=2000, out=500)", joined_logs)
+        self.assertIn("est_cost=$0.000600", joined_logs)
+
+    @patch("extract_info.services.client.chat.completions.parse")
     def test_extract_receipt_text_does_not_retry_model_refusal(self, parse):
         from extract_info.services import extract_receipt_text
 
@@ -773,6 +817,54 @@ class ProcessFileTaskReviewIntegrationTests(TestCase):
         _, kwargs = apply_extraction_result.call_args
         self.assertEqual(kwargs["items"][0].line_total, 71.28)
 
+    @patch("extract_info.tasks.notify_receipt_processed_task.delay")
+    @patch("extract_info.tasks.extraction_review.apply_extraction_result")
+    @patch("extract_info.tasks.extract_info_service.find_nearest_category")
+    @patch("extract_info.tasks.extract_info_service.extract_receipt_text")
+    @patch("extract_info.tasks.receipt_services.update_receipt")
+    def test_process_file_task_preserves_negative_inline_discount_item_total(
+        self,
+        update_receipt,
+        extract_receipt_text,
+        find_nearest_category,
+        apply_extraction_result,
+        notify_delay,
+    ):
+        from extract_info.tasks import process_file_task
+
+        extract_receipt_text.return_value = SimpleNamespace(
+            total={"value": 114.31, "source_text": "TOTAL 114.31", "confidence": 0.95},
+            items=[
+                SimpleNamespace(
+                    name={"value": "MANTEQUILLA", "source_text": "MANTEQUILLA 203.57 A", "confidence": 0.99},
+                    is_discount=False,
+                    unit_price={"value": 203.57, "source_text": "203.57 A", "confidence": 0.95},
+                    line_total={"value": 203.57, "source_text": "203.57 A", "confidence": 0.99},
+                    quantity={"value": 1, "source_text": "1", "confidence": 0.95},
+                    category={"value": "dairy", "source_text": "MANTEQUILLA", "confidence": 0.95},
+                ),
+                SimpleNamespace(
+                    name={"value": "CUPON DE DESCUENTO", "source_text": "CUPON DE DESCUENTO 89.26-A", "confidence": 0.99},
+                    is_discount=True,
+                    unit_price=None,
+                    line_total={"value": -89.26, "source_text": "89.26-A", "confidence": 0.99},
+                    quantity={"value": 1, "source_text": "CUPON DE DESCUENTO 89.26-A", "confidence": 0.85},
+                    category={"value": "other", "source_text": "CUPON DE DESCUENTO", "confidence": 1.0},
+                ),
+            ],
+        )
+        find_nearest_category.return_value = (None, [0.1, 0.2])
+        apply_extraction_result.return_value = self.application_result("completed")
+
+        result = process_file_task.run("receipt-id", "missing.jpg", "image")
+
+        self.assertTrue(result)
+        _, kwargs = apply_extraction_result.call_args
+        self.assertEqual(kwargs["items"][0].line_total, 203.57)
+        self.assertFalse(kwargs["items"][0].is_discount)
+        self.assertEqual(kwargs["items"][1].line_total, -89.26)
+        self.assertTrue(kwargs["items"][1].is_discount)
+
 
 class ReconcileClippedLineTotalsTests(TestCase):
     def test_keeps_printed_totals_when_printed_sum_balances_ticket_total(self):
@@ -818,3 +910,65 @@ class ReconcileClippedLineTotalsTests(TestCase):
         self.assertEqual(items[2].line_total, 23.37)
         # Large non-clipped discrepancy is not silently overwritten when total doesn't balance
         self.assertEqual(items[3].line_total, 45.00)
+
+
+class InlineDiscountReviewValidationTests(TestCase):
+    def test_parse_amounts_handles_trailing_minus_and_tax_code_flags(self):
+        from receipt.extraction_review import parse_amounts_from_source_text
+
+        self.assertEqual(parse_amounts_from_source_text("89.26-A"), [Decimal("-89.26")])
+        self.assertEqual(parse_amounts_from_source_text("CUPON DE DESCUENTO 89.26-A"), [Decimal("-89.26")])
+        self.assertEqual(parse_amounts_from_source_text("45.54-K"), [Decimal("-45.54")])
+        self.assertEqual(parse_amounts_from_source_text("118.00-"), [Decimal("-118.00")])
+        self.assertEqual(parse_amounts_from_source_text("-32.00"), [Decimal("-32.00")])
+        self.assertEqual(parse_amounts_from_source_text("203.57 A"), [Decimal("203.57")])
+
+    def test_validate_receipt_extraction_accepts_costco_inline_discount_and_reconciles_sum(self):
+        from receipt.extraction_review import validate_receipt_extraction
+
+        payload = {
+            "store_name": {"value": "costco", "source_text": "COSTCO", "confidence": 0.99},
+            "total": {"value": 114.31, "source_text": "TOTAL 114.31", "confidence": 0.99},
+            "items": [
+                {
+                    "name": {"value": "MANTEQUILLA", "source_text": "MANTEQUILLA 203.57 A", "confidence": 0.99},
+                    "is_discount": False,
+                    "unit_price": {"value": 203.57, "source_text": "203.57 A", "confidence": 0.95},
+                    "line_total": {"value": 203.57, "source_text": "203.57 A", "confidence": 0.99},
+                    "quantity": {"value": 1, "source_text": "1", "confidence": 0.95},
+                    "category": {"value": "dairy", "source_text": "MANTEQUILLA", "confidence": 0.95},
+                },
+                {
+                    "name": {"value": "CUPON DE DESCUENTO", "source_text": "CUPON DE DESCUENTO 89.26-A", "confidence": 0.99},
+                    "is_discount": True,
+                    "unit_price": None,
+                    "line_total": {"value": -89.26, "source_text": "89.26-A", "confidence": 0.99},
+                    "quantity": {"value": 1, "source_text": "CUPON DE DESCUENTO 89.26-A", "confidence": 0.85},
+                    "category": {"value": "other", "source_text": "CUPON DE DESCUENTO", "confidence": 1.0},
+                },
+            ],
+        }
+
+        result = validate_receipt_extraction(payload)
+        self.assertFalse(result.requires_review, msg=f"Unexpected issues: {result.issues}")
+        self.assertEqual(result.issues, [])
+
+    def test_validate_receipt_extraction_rejects_non_negative_discount_and_non_positive_regular_item(self):
+        from receipt.extraction_review import validate_receipt_extraction
+
+        bad_discount_payload = {
+            "store_name": {"value": "costco", "source_text": "COSTCO", "confidence": 0.99},
+            "total": {"value": 100.00, "source_text": "TOTAL 100.00", "confidence": 0.99},
+            "items": [
+                {
+                    "name": {"value": "CUPON DE DESCUENTO", "source_text": "CUPON 0.00", "confidence": 0.99},
+                    "is_discount": True,
+                    "unit_price": None,
+                    "line_total": {"value": 0.00, "source_text": "0.00", "confidence": 0.99},
+                    "quantity": {"value": 1, "source_text": "1", "confidence": 0.95},
+                    "category": {"value": "other", "source_text": "CUPON", "confidence": 1.0},
+                },
+            ],
+        }
+        res_disc = validate_receipt_extraction(bad_discount_payload)
+        self.assertTrue(any(i["code"] == "invalid_amount" for i in res_disc.issues))

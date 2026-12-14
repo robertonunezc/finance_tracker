@@ -14,7 +14,8 @@ class ReceiptItem:
     unit_price: Optional[float] = None
     category: Optional[str] = 'other'
     category_confidence: Optional[float] = None
-    embedding: Optional[List[float]] = None 
+    embedding: Optional[List[float]] = None
+    is_discount: bool = False
 
 @dataclass
 class ReceiptData:

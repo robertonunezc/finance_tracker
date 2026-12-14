@@ -1,0 +1,98 @@
+{
+  "thresholds": {
+    "total_threshold": 0.05,
+    "math_threshold": 0.05,
+    "qty_threshold": 0.01,
+    "item_total_threshold": 0.05,
+    "name_similarity_threshold": 0.55
+  },
+  "summary": {
+    "total_tickets": 1,
+    "evaluated_tickets": 1,
+    "errored_tickets": 0,
+    "tickets_all_checks_passed": 1,
+    "ticket_total_golden_match_rate": 1.0,
+    "ticket_math_reconcile_rate": 1.0,
+    "ticket_total_check_pass_rate": 1.0,
+    "tickets_with_no_missed_items": 1,
+    "tickets_with_all_items_qty_and_total_correct": 1,
+    "total_golden_items": 1,
+    "total_extracted_items": 1,
+    "total_matched_items": 1,
+    "total_missed_items": 0,
+    "total_extra_items": 0,
+    "item_micro_recall": 1.0,
+    "item_micro_precision": 1.0,
+    "item_micro_f1": 1.0,
+    "item_qty_accuracy_over_golden": 1.0,
+    "item_qty_accuracy_over_matched": 1.0,
+    "item_total_accuracy_over_golden": 1.0,
+    "item_total_accuracy_over_matched": 1.0,
+    "avg_latency_seconds": 9.83,
+    "model_resolution_counts": {
+      "gpt-4o-mini": 1
+    },
+    "escalation_rate": 0.0,
+    "avg_attempts": 1.0,
+    "fallback_count": 0,
+    "total_tokens": 29135,
+    "total_estimated_cost_usd": 0.004516,
+    "avg_estimated_cost_usd": 0.004516
+  },
+  "tickets": [
+    {
+      "ticket_id": "ticket16",
+      "image_path": "/Users/robertonunez/Documents/Dev/finance_tracker/eval_set/resources/ticket16.jpg",
+      "golden_path": "/Users/robertonunez/Documents/Dev/finance_tracker/eval_set/resources/ticket16.json",
+      "total_check": {
+        "golden_total": 119.0,
+        "extracted_total": 119.0,
+        "total_diff": 0.0,
+        "total_matches_golden": true,
+        "subtotal_used": 121.71,
+        "subtotal_source": "sum_items",
+        "global_discounts": 2.71,
+        "tax": 16.42,
+        "computed_total": 119.0,
+        "math_diff": 0.0,
+        "math_reconciles": true,
+        "passed": true
+      },
+      "golden_item_count": 1,
+      "extracted_item_count": 1,
+      "matched_items": [
+        {
+          "golden_name": "555491 POLLO ROSTIZADO",
+          "extracted_name": "POLLO ROSTIZADO",
+          "name_similarity": 0.824,
+          "golden_qty": 1.0,
+          "extracted_qty": 1.0,
+          "qty_correct": true,
+          "golden_total": 121.71,
+          "extracted_total": 121.71,
+          "total_correct": true,
+          "note": null
+        }
+      ],
+      "missed_items": [],
+      "extra_items": [],
+      "item_recall": 1.0,
+      "item_precision": 1.0,
+      "item_f1": 1.0,
+      "no_missed_items": true,
+      "qty_correct_count": 1,
+      "item_total_correct_count": 1,
+      "all_items_qty_and_total_correct": true,
+      "all_checks_passed": true,
+      "latency_seconds": 9.83,
+      "resolved_model": "gpt-4o-mini",
+      "resolved_tier": 1,
+      "extraction_attempts": 1,
+      "escalated": false,
+      "used_fallback": false,
+      "total_tokens": 29135,
+      "estimated_cost_usd": 0.004516,
+      "error": null
+    }
+  ]
+}

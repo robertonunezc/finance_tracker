@@ -51,9 +51,17 @@ def parse_amounts_from_source_text(source_text: str) -> list[Decimal]:
         return []
 
     amounts = []
-    amount_pattern = r"(?<![\w.])-?\$?\s*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?(?![\w.])"
-    for raw_amount in re.findall(amount_pattern, source_text):
-        normalized = raw_amount.replace("$", "").replace(",", "").replace(" ", "")
+    # Matches standard amounts ("$1,249.00", "-32.00") as well as Mexican receipt
+    # trailing-minus discount formats ("118.00-", "89.26-A", "45.54-K").
+    amount_pattern = (
+        r"(?<![\w.])(-?)\$?\s*"
+        r"((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)"
+        r"(?:(-)(?![\d])(?:\s*[A-Za-z](?![A-Za-z0-9]))?|(?![\w.]))"
+    )
+    for leading_minus, raw_number, trailing_minus in re.findall(amount_pattern, source_text):
+        normalized = raw_number.replace(",", "").replace(" ", "")
+        if leading_minus or trailing_minus:
+            normalized = f"-{normalized}"
         try:
             amounts.append(Decimal(normalized).quantize(Decimal("0.01")))
         except InvalidOperation:
@@ -323,6 +331,7 @@ def _validate_required_item_fields(index: int, item: Mapping[str, Any], issues: 
             source_text=_field_source(name),
         ))
 
+    is_discount = _item_is_discount(item)
     line_total_amount = _field_decimal(line_total)
     if line_total_amount is None:
         issues.append(_issue(
@@ -332,6 +341,15 @@ def _validate_required_item_fields(index: int, item: Mapping[str, Any], issues: 
             extracted_value=_field_raw_value(line_total),
             source_text=_field_source(line_total),
         ))
+    elif is_discount:
+        if line_total_amount >= Decimal("0.00"):
+            issues.append(_issue(
+                path=f"items[{index}].line_total",
+                code="invalid_amount",
+                message="Discount line total must be less than zero.",
+                extracted_value=_field_raw_value(line_total),
+                source_text=_field_source(line_total),
+            ))
     elif line_total_amount <= Decimal("0.00"):
         issues.append(_issue(
             path=f"items[{index}].line_total",
@@ -561,23 +579,53 @@ def _item_is_discount(item: Mapping[str, Any]) -> bool:
     return bool(value)
 
 
+def _summary_discounts_total(payload: Mapping[str, Any]) -> Decimal:
+    summary_discounts = payload.get("summary_discounts") or payload.get("ticket_discounts") or []
+    if summary_discounts:
+        total = Decimal("0.00")
+        for entry in summary_discounts:
+            if not isinstance(entry, Mapping):
+                continue
+            amount = _field_decimal(entry.get("amount"))
+            if amount is not None:
+                total += abs(amount)
+        return total.quantize(Decimal("0.01"))
+    discount = _field_decimal(payload.get("discount"))
+    return abs(discount).quantize(Decimal("0.01")) if discount is not None else Decimal("0.00")
+
+
 def _validate_item_sum(payload: Mapping[str, Any], issues: list[dict[str, Any]]) -> None:
     total = _field_decimal(payload.get("total"))
     if total is None or total <= Decimal("0.00"):
         return
 
-    discount = _field_decimal(payload.get("discount")) or Decimal("0.00")
     items_total = Decimal("0.00")
+    inline_discounts = Decimal("0.00")
     saw_item_total = False
     for item in payload.get("items") or []:
         line_total = _field_decimal(item.get("line_total"))
-        if line_total is None or line_total <= Decimal("0.00"):
+        if line_total is None:
+            continue
+        if _item_is_discount(item) or line_total < Decimal("0.00"):
+            inline_discounts += abs(line_total)
+            continue
+        if line_total <= Decimal("0.00"):
             continue
         saw_item_total = True
         items_total += line_total
 
     if not saw_item_total:
         return
+
+    summary_discounts = _summary_discounts_total(payload)
+    if (
+        inline_discounts > Decimal("0.00")
+        and summary_discounts > Decimal("0.00")
+        and abs(summary_discounts - inline_discounts) <= ITEM_LINE_MATH_TOLERANCE
+    ):
+        discount = inline_discounts
+    else:
+        discount = (inline_discounts + summary_discounts).quantize(Decimal("0.01"))
 
     adjusted_item_total = items_total - discount
     raw_difference = abs(items_total - total)
@@ -684,7 +732,10 @@ def _sum_extracted_item_line_totals(payload: Mapping[str, Any]) -> tuple[Decimal
         if not isinstance(item, Mapping):
             continue
         line_total = _field_decimal(item.get("line_total"))
-        if line_total is None or line_total <= Decimal("0.00"):
+        if line_total is None or line_total == Decimal("0.00"):
+            continue
+        if _item_is_discount(item) or line_total < Decimal("0.00"):
+            items_total -= abs(line_total)
             continue
         items_total += line_total
         valid_item_count += 1

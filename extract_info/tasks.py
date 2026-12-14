@@ -2,6 +2,7 @@ from celery import shared_task
 import logging
 import os
 import tempfile
+import time
 from decimal import Decimal, InvalidOperation
 
 from extract_info import services as extract_info_service
@@ -25,6 +26,7 @@ def process_file_task(self, receipt_id: str, file_path: str, file_type: str = "i
     file_path is the relative path in the media volume.
     file_type should be 'image', 'audio', or 'pdf'.
     """
+    task_start = time.perf_counter()
     try:
         logger.info(f"Starting task: process_file_task for receipt {receipt_id} (type: {file_type}). Attempt: {self.request.retries + 1}")
         
@@ -46,43 +48,54 @@ def process_file_task(self, receipt_id: str, file_path: str, file_type: str = "i
         if hasattr(ticket, 'items') and ticket.items:
             for item in ticket.items:
                 item_name = str(extraction_review.field_value(item.name) or "")
+                item_is_discount = bool(getattr(item, "is_discount", False))
                 item_quantity = _positive_item_quantity(extraction_review.field_value(item.quantity)) or Decimal("1.000")
                 item_unit_price = _positive_item_amount(
                     extraction_review.field_value(getattr(item, "unit_price", None))
                 )
-                item_line_total = _positive_item_amount(
-                    extraction_review.field_value(getattr(item, "line_total", None))
-                )
-                if item_line_total is None:
-                    item_line_total = _positive_item_amount(
-                        extraction_review.field_value(getattr(item, "price", None))
-                    )
-                if item_line_total is None and item_unit_price is not None:
+                raw_line_total = extraction_review.field_value(getattr(item, "line_total", None))
+                if raw_line_total is None:
+                    raw_line_total = extraction_review.field_value(getattr(item, "price", None))
+                if item_is_discount:
+                    item_line_total = _signed_item_amount(raw_line_total)
+                    if item_line_total is not None and item_line_total > Decimal("0.00"):
+                        item_line_total = -item_line_total
+                else:
+                    item_line_total = _positive_item_amount(raw_line_total)
+                    if item_line_total is None:
+                        signed_total = _signed_item_amount(raw_line_total)
+                        if signed_total is not None and signed_total < Decimal("0.00"):
+                            item_is_discount = True
+                            item_line_total = signed_total
+                if item_line_total is None and not item_is_discount and item_unit_price is not None:
                     item_line_total = item_unit_price * Decimal(str(item_quantity))
                 vector_data = None
                 extracted_category, category_confidence = _extracted_item_category(item)
                 category = extracted_category or Category.OTHER
-                try:
-                    matched_category, vector_data = extract_info_service.find_nearest_category(item_name_string=item_name)
-                    matched_category = extract_info_service.normalize_category_key(matched_category)
-                    if matched_category and matched_category != Category.OTHER:
-                        category = matched_category
-                        category_confidence = None
-                    elif extracted_category and extracted_category != Category.OTHER:
-                        category = extracted_category
-                    else:
-                        category = extract_info_service.normalize_category_key(
-                            extract_info_service.categorize_item(item_name)
-                        ) or extracted_category or Category.OTHER
-                        if category != extracted_category:
+                if item_is_discount:
+                    category = Category.OTHER
+                else:
+                    try:
+                        matched_category, vector_data = extract_info_service.find_nearest_category(item_name_string=item_name)
+                        matched_category = extract_info_service.normalize_category_key(matched_category)
+                        if matched_category and matched_category != Category.OTHER:
+                            category = matched_category
                             category_confidence = None
-                except Exception as exc:
-                    logger.warning("Category enrichment failed for receipt %s item %s: %s", receipt_id, item_name, exc)
-                    if extracted_category:
-                        category = extracted_category
-                    else:
-                        category = Category.OTHER
-                        category_confidence = 0.0
+                        elif extracted_category and extracted_category != Category.OTHER:
+                            category = extracted_category
+                        else:
+                            category = extract_info_service.normalize_category_key(
+                                extract_info_service.categorize_item(item_name)
+                            ) or extracted_category or Category.OTHER
+                            if category != extracted_category:
+                                category_confidence = None
+                    except Exception as exc:
+                        logger.warning("Category enrichment failed for receipt %s item %s: %s", receipt_id, item_name, exc)
+                        if extracted_category:
+                            category = extracted_category
+                        else:
+                            category = Category.OTHER
+                            category_confidence = 0.0
                 receipt_item = ReceiptItemData(
                     name=item_name,
                     unit_price=float(item_unit_price) if item_unit_price is not None else None,
@@ -90,7 +103,8 @@ def process_file_task(self, receipt_id: str, file_path: str, file_type: str = "i
                     quantity=item_quantity,
                     category=category,
                     category_confidence=category_confidence,
-                    embedding=vector_data
+                    embedding=vector_data,
+                    is_discount=item_is_discount,
                 )
                 items.append(receipt_item)
         else:
@@ -107,11 +121,28 @@ def process_file_task(self, receipt_id: str, file_path: str, file_type: str = "i
             ticket=ticket,
             items=items,
         )
+        meta = getattr(ticket, "extraction_metadata", None) or {}
+        discount_count = sum(1 for item in items if getattr(item, "is_discount", False))
+        issue_count = len(getattr(application_result.validation, "issues", []) or [])
+        est_cost = meta.get("estimated_cost_usd")
         logger.info(
-            "Receipt %s saved with status %s and %s items",
+            "Receipt %s processed | status=%s | total=%s | items=%s (discounts=%s) | "
+            "issues=%s | model=%s (tier=%s, attempts=%s, escalated=%s, fallback=%s) | "
+            "tokens=%s | est_cost=%s | task_elapsed=%.2fs",
             receipt_id,
             application_result.status,
+            application_result.total_amount,
             len(items),
+            discount_count,
+            issue_count,
+            meta.get("resolved_model"),
+            meta.get("resolved_tier"),
+            meta.get("attempts"),
+            meta.get("escalated"),
+            meta.get("used_fallback"),
+            meta.get("total_tokens"),
+            f"${est_cost:.6f}" if est_cost is not None else "N/A",
+            time.perf_counter() - task_start,
         )
         
         # Cleanup temp file
@@ -160,13 +191,18 @@ def _field_confidence(field):
 
 
 def _positive_item_amount(value):
+    amount = _signed_item_amount(value)
+    if amount is None or amount <= Decimal("0.00"):
+        return None
+    return amount
+
+
+def _signed_item_amount(value):
     if value in (None, ""):
         return None
     try:
         amount = Decimal(str(value).replace(",", ""))
     except (InvalidOperation, ValueError):
-        return None
-    if amount <= Decimal("0.00"):
         return None
     return amount.quantize(Decimal("0.01"))
 
