@@ -449,7 +449,7 @@ def _collect_confidence_issues(
     )
 
     for index, item in enumerate(payload.get("items") or []):
-        for field_name in ("unit_price", "line_total", "quantity"):
+        for field_name in ("unit_price", "line_total"):
             if field_name == "unit_price" and _field_is_blank(item.get(field_name)):
                 continue
             _collect_field_confidence(
@@ -463,6 +463,12 @@ def _collect_confidence_issues(
             item.get("name"),
             issues,
             field_label="Item name",
+        )
+        _collect_non_blocking_field_confidence(
+            f"items[{index}].quantity",
+            item.get("quantity"),
+            issues,
+            field_label="Item quantity",
         )
         _collect_non_blocking_field_confidence(
             f"items[{index}].category",

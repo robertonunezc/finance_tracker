@@ -171,7 +171,9 @@
                     <input class="form-control text-end" name="item_{{ row.index }}_quantity" type="number" min="0.001" step="0.001" value="{{ row.item.quantity }}">
                     {% if row.issues.quantity %}
                       <div class="field-issue-list justify-content-end" data-field-issues="items[{{ row.index }}].quantity">
-                        {% for issue in row.issues.quantity %}<span class="field-issue">{{ issue.code }}</span>{% endfor %}
+                        {% for issue in row.issues.quantity %}
+                          <span class="field-issue{% if issue.severity == 'warning' %} field-issue-warning{% endif %}">{{ issue.code }}</span>
+                        {% endfor %}
                       </div>
                     {% endif %}
                   </td>

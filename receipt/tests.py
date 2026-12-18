@@ -1081,6 +1081,24 @@ class ReceiptExtractionValidationTests(TestCase):
         self.assertEqual(result.warning_issues[0]["code"], "low_confidence")
         self.assertEqual(result.warning_issues[0]["severity"], "warning")
 
+    def test_low_item_quantity_confidence_is_non_blocking_warning_when_math_reconciles(self):
+        from receipt.extraction_review import validate_receipt_extraction
+
+        payload = self.valid_payload()
+        payload["items"][0]["quantity"]["confidence"] = 0.50
+
+        result = validate_receipt_extraction(payload)
+
+        self.assertFalse(result.requires_review)
+        self.assertEqual(result.blocking_issues, [])
+        self.assertEqual(result.overall_confidence, 0.93)
+        self.assertEqual(len(result.warning_issues), 1)
+        warning = result.warning_issues[0]
+        self.assertEqual(warning["path"], "items[0].quantity")
+        self.assertEqual(warning["code"], "low_confidence")
+        self.assertEqual(warning["severity"], "warning")
+        self.assertEqual(warning["details"], {"confidence": 0.5})
+
     def test_missing_category_confidence_is_non_blocking_warning(self):
         from receipt.extraction_review import validate_receipt_extraction
 
